@@ -54,9 +54,14 @@ sorted, merged minute ranges for each weekday, so an overnight interval is
 split at midnight and overlapping or adjacent ranges are combined. One-off
 exceptions are deferred.
 
-The planned optimizer will keep each task within one indivisible work period
-and maximize the number of fully scheduled tasks. Free time is treated as
-eligible calendar time only, not as a claim of cognitive capacity.
+The weekly optimizer is an independent component. It accepts task data,
+recurring availability, and a Monday week start, then returns a plan without
+reading storage or changing tasks. Its branch-and-bound search keeps each task
+within one indivisible work period and maximizes the number of fully scheduled
+tasks. Hard deadlines constrain placements; soft deadlines are preferences.
+Free time is treated as eligible calendar time only, not as a claim of
+cognitive capacity. The result distinguishes tasks that cannot fit on their
+own from tasks left out because they conflict with the selected plan.
 
 ## Shared Task Domain Boundary
 

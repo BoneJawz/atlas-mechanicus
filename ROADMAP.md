@@ -15,8 +15,8 @@
 
 1. Represent task deadlines as calendar dates — current
 2. Let the user configure an IANA time zone and recurring weekly unavailable periods — current
-3. Generate a Monday-through-Sunday schedule
-4. Maximize the number of fully scheduled tasks; keep each task within one work period
+3. Generate a Monday-through-Sunday schedule with the independent weekly optimizer — current
+4. Maximize the number of fully scheduled tasks; keep each task within one work period — current
 
 One-off unavailable dates, task splitting, external calendar integrations, and human workload optimization remain later work.
 

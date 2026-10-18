@@ -5,8 +5,9 @@ use atlas_mechanicus::domain::{
     CommitmentLevel, DailyTimeRange, Deadline, DeadlineKind, Task, TaskId, TaskStatus, Weekday,
     WeeklyAvailability,
 };
+use atlas_mechanicus::optimizer::{UnscheduledReason, WeeklyOptimizer};
 use atlas_mechanicus::storage::TaskStore;
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 
 fn main() -> io::Result<()> {
@@ -20,6 +21,7 @@ fn main() -> io::Result<()> {
         println!("  3) Edit a task");
         println!("  4) Remove a task");
         println!("  5) Manage weekly unavailable times");
+        println!("  6) Optimize this week");
         println!("  0) Exit");
         println!("Task file: {}", store.path().display());
 
@@ -38,9 +40,13 @@ fn main() -> io::Result<()> {
             "3" => edit_task(&mut store),
             "4" => remove_task(&mut store),
             "5" => manage_availability(&mut store),
+            "6" => {
+                show_weekly_plan(&store);
+                Ok(())
+            }
             "0" | "q" | "quit" => break,
             _ => {
-                println!("Choose 1, 2, 3, 4, 5, or 0.");
+                println!("Choose 1, 2, 3, 4, 5, 6, or 0.");
                 continue;
             }
         };
@@ -55,6 +61,62 @@ fn main() -> io::Result<()> {
 
     println!("Goodbye.");
     Ok(())
+}
+
+fn show_weekly_plan(store: &TaskStore) {
+    let availability = store.weekly_availability();
+    let local_today = Utc::now()
+        .with_timezone(&availability.time_zone())
+        .date_naive();
+    let week_start = local_today
+        - chrono::Duration::days(i64::from(local_today.weekday().num_days_from_monday()));
+    let plan = match WeeklyOptimizer.optimize(store.list_tasks(), availability, week_start) {
+        Ok(plan) => plan,
+        Err(error) => {
+            println!("Could not create a weekly plan: {error}");
+            return;
+        }
+    };
+
+    println!(
+        "\nWeekly plan starting {} ({})",
+        plan.week_start(),
+        plan.time_zone()
+    );
+    println!("Scheduled {} task(s):", plan.scheduled_count());
+    if plan.scheduled().is_empty() {
+        println!("  No tasks fit the available time and deadline constraints.");
+    }
+    for item in plan.scheduled() {
+        let start = item.start().with_timezone(&plan.time_zone());
+        let end = item.end().with_timezone(&plan.time_zone());
+        println!(
+            "  {}  {}–{}",
+            item.title(),
+            start.format("%a %Y-%m-%d %H:%M"),
+            end.format("%a %Y-%m-%d %H:%M")
+        );
+    }
+    if !plan.unscheduled().is_empty() {
+        println!("Unscheduled or excluded tasks:");
+        for item in plan.unscheduled() {
+            println!("  {}: {}", item.title(), unscheduled_reason(item.reason()));
+        }
+    }
+}
+
+fn unscheduled_reason(reason: UnscheduledReason) -> &'static str {
+    match reason {
+        UnscheduledReason::NoEstimate => "no estimated duration is available",
+        UnscheduledReason::AlreadyCompleted => "already completed",
+        UnscheduledReason::Cancelled => "cancelled",
+        UnscheduledReason::CannotFitWithinWeekAndHardDeadline => {
+            "cannot fit in available time within the week and hard deadline"
+        }
+        UnscheduledReason::LeftOutToMaximizeTaskCount => {
+            "not selected by the maximum-task plan because it conflicts with selected tasks"
+        }
+    }
 }
 
 fn open_store() -> io::Result<TaskStore> {
