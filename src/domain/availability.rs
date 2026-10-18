@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const DEFAULT_TIME_ZONE: &str = "America/Indianapolis";
-const LAST_MINUTE_OF_DAY: u16 = 1439;
+pub(crate) const MINUTES_PER_DAY: u16 = 1440;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Weekday {
@@ -40,7 +40,7 @@ impl Weekday {
         }
     }
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Monday => 0,
             Self::Tuesday => 1,
@@ -52,7 +52,7 @@ impl Weekday {
         }
     }
 
-    fn from_chrono(day: ChronoWeekday) -> Self {
+    pub(crate) fn from_chrono(day: ChronoWeekday) -> Self {
         match day {
             ChronoWeekday::Mon => Self::Monday,
             ChronoWeekday::Tue => Self::Tuesday,
@@ -65,8 +65,8 @@ impl Weekday {
     }
 }
 
-/// A normalized, inclusive minute range within a single calendar day.
-/// Minutes are numbered from 00:00 (0) through 23:59 (1439).
+/// A normalized minute range within a single calendar day.
+/// A half-open minute range within a day; the end may be 1440 (midnight).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DailyTimeRange {
     start_minute: u16,
@@ -74,6 +74,13 @@ pub struct DailyTimeRange {
 }
 
 impl DailyTimeRange {
+    pub(crate) const fn from_minutes(start_minute: u16, end_minute: u16) -> Self {
+        Self {
+            start_minute,
+            end_minute,
+        }
+    }
+
     pub const fn start_minute(self) -> u16 {
         self.start_minute
     }
@@ -84,7 +91,7 @@ impl DailyTimeRange {
 
     pub fn contains(&self, time: NaiveTime) -> bool {
         let minute = (time.hour() * 60 + time.minute()) as u16;
-        (self.start_minute..=self.end_minute).contains(&minute)
+        (self.start_minute..self.end_minute).contains(&minute)
     }
 }
 
@@ -102,12 +109,33 @@ impl WeeklyAvailability {
         }
     }
 
+    pub(crate) fn restore(time_zone: Tz, unavailable_by_day: [Vec<DailyTimeRange>; 7]) -> Self {
+        Self {
+            time_zone,
+            unavailable_by_day,
+        }
+    }
+
+    pub fn unavailable_by_day(&self) -> &[Vec<DailyTimeRange>; 7] {
+        &self.unavailable_by_day
+    }
+
     pub const fn time_zone(&self) -> Tz {
         self.time_zone
     }
 
     pub fn set_time_zone(&mut self, time_zone: Tz) {
         self.time_zone = time_zone;
+    }
+
+    pub(crate) fn normalize_legacy_ranges(&mut self) {
+        for periods in &mut self.unavailable_by_day {
+            for period in periods {
+                if period.start_minute == 0 && period.end_minute == 1439 {
+                    period.end_minute = MINUTES_PER_DAY;
+                }
+            }
+        }
     }
 
     pub fn unavailable_on(&self, weekday: Weekday) -> &[DailyTimeRange] {
@@ -132,14 +160,16 @@ impl WeeklyAvailability {
         if start < end {
             self.insert_daily_range(weekday, start, end);
         } else {
-            self.insert_daily_range(weekday, start, LAST_MINUTE_OF_DAY);
-            self.insert_daily_range(weekday.next(), 0, end);
+            self.insert_daily_range(weekday, start, MINUTES_PER_DAY);
+            if end > 0 {
+                self.insert_daily_range(weekday.next(), 0, end);
+            }
         }
         Ok(())
     }
 
     pub fn add_all_day_off(&mut self, weekday: Weekday) {
-        self.insert_daily_range(weekday, 0, LAST_MINUTE_OF_DAY);
+        self.insert_daily_range(weekday, 0, MINUTES_PER_DAY);
     }
 
     /// Removes one normalized interval from a day, by its zero-based index.
@@ -162,41 +192,53 @@ impl WeeklyAvailability {
 
     pub(crate) fn validate(&self) -> Result<(), AvailabilityError> {
         for periods in &self.unavailable_by_day {
-            for (index, period) in periods.iter().enumerate() {
-                if period.start_minute > period.end_minute || period.end_minute > LAST_MINUTE_OF_DAY
-                {
-                    return Err(AvailabilityError::InvalidStoredRange);
-                }
-                if index > 0
-                    && periods[index - 1].end_minute.saturating_add(1) >= period.start_minute
-                {
-                    return Err(AvailabilityError::InvalidStoredRange);
-                }
-            }
+            validate_ranges(periods)?;
         }
         Ok(())
     }
 
     fn insert_daily_range(&mut self, weekday: Weekday, start_minute: u16, end_minute: u16) {
         let periods = &mut self.unavailable_by_day[weekday.index()];
-        periods.push(DailyTimeRange {
-            start_minute,
-            end_minute,
-        });
-        periods.sort_unstable_by_key(|range| range.start_minute);
-
-        let mut merged: Vec<DailyTimeRange> = Vec::with_capacity(periods.len());
-        for range in periods.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if range.start_minute <= last.end_minute.saturating_add(1) {
-                    last.end_minute = last.end_minute.max(range.end_minute);
-                    continue;
-                }
-            }
-            merged.push(range);
-        }
-        *periods = merged;
+        insert_normalized_range(periods, start_minute, end_minute);
     }
+}
+
+pub(crate) fn insert_normalized_range(
+    periods: &mut Vec<DailyTimeRange>,
+    start_minute: u16,
+    end_minute: u16,
+) {
+    if start_minute >= end_minute || end_minute > MINUTES_PER_DAY {
+        return;
+    }
+    periods.push(DailyTimeRange {
+        start_minute,
+        end_minute,
+    });
+    periods.sort_unstable_by_key(|range| range.start_minute);
+    let mut merged: Vec<DailyTimeRange> = Vec::with_capacity(periods.len());
+    for range in periods.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if range.start_minute <= last.end_minute {
+                last.end_minute = last.end_minute.max(range.end_minute);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    *periods = merged;
+}
+
+pub(crate) fn validate_ranges(periods: &[DailyTimeRange]) -> Result<(), AvailabilityError> {
+    for (index, period) in periods.iter().enumerate() {
+        if period.start_minute >= period.end_minute || period.end_minute > MINUTES_PER_DAY {
+            return Err(AvailabilityError::InvalidStoredRange);
+        }
+        if index > 0 && periods[index - 1].end_minute >= period.start_minute {
+            return Err(AvailabilityError::InvalidStoredRange);
+        }
+    }
+    Ok(())
 }
 
 impl Default for WeeklyAvailability {
@@ -208,7 +250,7 @@ impl Default for WeeklyAvailability {
     }
 }
 
-fn minute_of_day(time: NaiveTime) -> Result<u16, AvailabilityError> {
+pub(crate) fn minute_of_day(time: NaiveTime) -> Result<u16, AvailabilityError> {
     if time.second() != 0 || time.nanosecond() != 0 {
         return Err(AvailabilityError::TimeMustUseWholeMinutes);
     }
@@ -216,6 +258,9 @@ fn minute_of_day(time: NaiveTime) -> Result<u16, AvailabilityError> {
 }
 
 fn time_from_minute(minute: u16) -> NaiveTime {
+    if minute == MINUTES_PER_DAY {
+        return NaiveTime::MIN;
+    }
     NaiveTime::from_hms_opt(u32::from(minute / 60), u32::from(minute % 60), 0)
         .expect("validated minute of day is in range")
 }
@@ -256,6 +301,7 @@ impl std::error::Error for AvailabilityError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{AssociationId, AssociationPolicy, AssociationWindowType};
 
     fn at(hour: u32, minute: u32) -> NaiveTime {
         NaiveTime::from_hms_opt(hour, minute, 0).unwrap()
@@ -280,7 +326,7 @@ mod tests {
                 .iter()
                 .map(|range| (range.start_minute(), range.end_minute()))
                 .collect::<Vec<_>>(),
-            vec![range(17 * 60, 23 * 60 + 59)]
+            vec![(17 * 60, 1440)]
         );
         assert_eq!(
             availability
@@ -305,7 +351,7 @@ mod tests {
             .add_unavailable_period(Weekday::Monday, at(8, 0), at(9, 0))
             .unwrap();
         availability
-            .add_unavailable_period(Weekday::Monday, at(9, 1), at(10, 0))
+            .add_unavailable_period(Weekday::Monday, at(9, 0), at(10, 0))
             .unwrap();
 
         let ranges = availability
@@ -327,5 +373,104 @@ mod tests {
         let saturday = NaiveDate::from_ymd_opt(2026, 10, 24).unwrap();
         assert!(availability.is_unavailable(saturday, at(23, 59)));
         assert!(!availability.is_unavailable(tuesday, at(23, 59)));
+    }
+
+    #[test]
+    fn interval_end_is_available_for_a_new_calendar_block() {
+        let mut availability = WeeklyAvailability::default();
+        availability
+            .add_unavailable_period(Weekday::Monday, at(0, 0), at(8, 0))
+            .unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+
+        assert!(availability.is_unavailable(monday, at(7, 59)));
+        assert!(!availability.is_unavailable(monday, at(8, 0)));
+    }
+
+    #[test]
+    fn association_windows_merge_and_hard_off_limits_apply_only_to_that_association() {
+        let research = AssociationId::new();
+        let personal = AssociationId::new();
+        let mut research_policy = AssociationPolicy::new(research);
+        research_policy
+            .add_window(
+                AssociationWindowType::HardAllowed,
+                Weekday::Monday,
+                at(9, 0),
+                at(12, 0),
+            )
+            .unwrap();
+        research_policy
+            .add_window(
+                AssociationWindowType::HardAllowed,
+                Weekday::Monday,
+                at(11, 0),
+                at(14, 0),
+            )
+            .unwrap();
+        research_policy
+            .add_window(
+                AssociationWindowType::HardForbidden,
+                Weekday::Monday,
+                at(12, 0),
+                at(13, 0),
+            )
+            .unwrap();
+        let mut personal_policy = AssociationPolicy::new(personal);
+        personal_policy
+            .add_window(
+                AssociationWindowType::HardAllowed,
+                Weekday::Monday,
+                at(9, 0),
+                at(14, 0),
+            )
+            .unwrap();
+
+        let monday = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+        assert_eq!(
+            research_policy
+                .windows_on(AssociationWindowType::HardAllowed, Weekday::Monday)
+                .len(),
+            1
+        );
+        assert!(!research_policy.is_allowed_at(monday, at(12, 30)));
+        assert!(personal_policy.is_allowed_at(monday, at(12, 30)));
+        assert!(!research_policy.is_allowed_at(monday, at(14, 0)));
+    }
+
+    #[test]
+    fn forbidden_only_policy_is_unrestricted_outside_its_windows() {
+        let mut policy = AssociationPolicy::new(AssociationId::new());
+        policy
+            .add_window(
+                AssociationWindowType::HardForbidden,
+                Weekday::Monday,
+                at(9, 0),
+                at(10, 0),
+            )
+            .unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+        assert!(!policy.has_allowed_windows());
+        assert!(policy.is_allowed_at(monday, at(8, 59)));
+        assert!(!policy.is_allowed_at(monday, at(9, 30)));
+        assert!(policy.is_allowed_at(monday, at(10, 0)));
+    }
+
+    #[test]
+    fn association_overnight_window_splits_at_local_midnight() {
+        let mut policy = AssociationPolicy::new(AssociationId::new());
+        policy
+            .add_window(
+                AssociationWindowType::HardAllowed,
+                Weekday::Monday,
+                at(22, 0),
+                at(8, 0),
+            )
+            .unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+        let tuesday = monday.succ_opt().unwrap();
+        assert!(policy.is_allowed_at(monday, at(23, 30)));
+        assert!(policy.is_allowed_at(tuesday, at(7, 30)));
+        assert!(!policy.is_allowed_at(tuesday, at(8, 0)));
     }
 }

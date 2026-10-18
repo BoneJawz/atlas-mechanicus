@@ -1,7 +1,15 @@
+pub mod association;
+pub mod association_policy;
 pub mod availability;
+pub mod fixed_event;
 pub mod task;
 
+pub use association::{
+    ActivityAssociation, Association, AssociationError, AssociationId, QuotaId, WorkQuota,
+};
+pub use association_policy::{AssociationPolicy, AssociationWindowType};
 pub use availability::{AvailabilityError, DailyTimeRange, Weekday, WeeklyAvailability};
+pub use fixed_event::{FixedEvent, FixedEventError};
 pub use task::{
     CommitmentLevel, Deadline, DeadlineKind, Importance, Task, TaskError, TaskId, TaskStatus,
 };

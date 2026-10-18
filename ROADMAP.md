@@ -14,11 +14,14 @@
 ## Phase 3 — Weekly Calendar Scheduling
 
 1. Represent task deadlines as calendar dates — current
-2. Let the user configure an IANA time zone and recurring weekly unavailable periods — current
+2. Let the user configure an IANA time zone and global unavailable periods and optional recurring weekly hard-allowed/hard-forbidden association windows — current
 3. Generate a Monday-through-Sunday schedule with the independent weekly optimizer — current
 4. Maximize the number of fully scheduled tasks; keep each task within one work period — current
+5. Enter and persist fixed event intervals; report quota credit for associated events — current
+6. Define activity associations and weekly quotas; link tasks and events and report quota progress — current
+7. Resolve association windows before search; tasks without policy remain globally schedulable — current
 
-One-off unavailable dates, task splitting, external calendar integrations, and human workload optimization remain later work.
+Enforcing quota targets through generated or splittable work sessions, flexible commitments, one-off unavailable dates, task splitting, external calendar integrations, and human workload optimization remain later work.
 
 ## Phase 4 — Human Workload Model
 

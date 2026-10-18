@@ -69,11 +69,15 @@ The scheduler should eventually consider human workload and recovery in addition
 Build an independent deterministic weekly optimizer and its planning inputs.
 
 - Task deadlines are calendar dates with hard or soft kinds.
-- Users can configure recurring weekly unavailable periods in one IANA time zone.
-- Store and display unavailable time as sorted, merged daily ranges; split overnight input at midnight.
+- Users can configure recurring weekly hard-allowed and hard-forbidden windows per user-defined association in one IANA time zone.
+- Store and display periods as sorted, merged daily ranges; split overnight input at local midnight. An empty allowed-window set means unrestricted by association policy; forbidden periods are subtracted. Global unavailable periods still apply.
 - Keep the existing simple terminal interface and local JSON persistence.
+- Users can add and remove date-specific fixed events in the terminal and associate them with a user-defined activity association.
 - Preserve existing saved tasks when changing the storage format.
 - The weekly optimizer accepts task, availability, and week data as inputs, keeps tasks indivisible, and maximizes the number of fully scheduled tasks.
+- Users define activity associations and weekly quotas; tasks and fixed events can each link to one association.
+- Tasks may have no association or one primary association; association policy is optional. Fixed events block every association.
 - Report tasks that cannot fit individually separately from tasks left out by conflicts with the selected plan.
+- Report quota progress using associated fixed-event time and scheduled task estimates; quota targets do not yet create schedulable work.
 
-Do not add agent orchestration, calendar integrations, one-off availability exceptions, task splitting, or human workload optimization in this milestone.
+Do not add agent orchestration, calendar integrations, one-off availability exceptions, flexible commitments, task splitting, or human workload optimization in this milestone.

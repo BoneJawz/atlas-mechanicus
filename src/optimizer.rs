@@ -10,7 +10,10 @@ use chrono::{
 use chrono_tz::Tz;
 use std::time::Duration;
 
-use crate::domain::{DeadlineKind, Task, TaskId, TaskStatus, WeeklyAvailability};
+use crate::domain::{
+    AssociationId, AssociationPolicy, DeadlineKind, FixedEvent, QuotaId, Task, TaskId, TaskStatus,
+    WeeklyAvailability, WorkQuota,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WeeklyOptimizer;
@@ -72,6 +75,8 @@ pub struct WeeklyPlan {
     time_zone: Tz,
     scheduled: Vec<ScheduledTask>,
     unscheduled: Vec<UnscheduledTask>,
+    fixed_events: Vec<FixedEvent>,
+    quota_progress: Vec<QuotaProgress>,
 }
 
 impl WeeklyPlan {
@@ -90,12 +95,56 @@ impl WeeklyPlan {
     pub fn scheduled_count(&self) -> usize {
         self.scheduled.len()
     }
+    pub fn fixed_events(&self) -> &[FixedEvent] {
+        &self.fixed_events
+    }
+    pub fn quota_progress(&self) -> &[QuotaProgress] {
+        &self.quota_progress
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuotaProgress {
+    quota_id: QuotaId,
+    quota_name: String,
+    association_id: AssociationId,
+    target: Duration,
+    event_time: Duration,
+    scheduled_task_time: Duration,
+}
+
+impl QuotaProgress {
+    pub const fn quota_id(&self) -> QuotaId {
+        self.quota_id
+    }
+    pub fn quota_name(&self) -> &str {
+        &self.quota_name
+    }
+    pub const fn association_id(&self) -> AssociationId {
+        self.association_id
+    }
+    pub const fn target(&self) -> Duration {
+        self.target
+    }
+    pub const fn event_time(&self) -> Duration {
+        self.event_time
+    }
+    pub const fn scheduled_task_time(&self) -> Duration {
+        self.scheduled_task_time
+    }
+    pub fn total(&self) -> Duration {
+        self.event_time + self.scheduled_task_time
+    }
+    pub fn remaining(&self) -> Duration {
+        self.target.saturating_sub(self.total())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OptimizerError {
     WeekMustStartOnMonday,
     InvalidLocalWeekBoundary,
+    OverlappingFixedEvents,
 }
 
 impl std::fmt::Display for OptimizerError {
@@ -104,6 +153,9 @@ impl std::fmt::Display for OptimizerError {
             Self::WeekMustStartOnMonday => f.write_str("the planning week must start on Monday"),
             Self::InvalidLocalWeekBoundary => {
                 f.write_str("could not resolve a local week boundary in the configured time zone")
+            }
+            Self::OverlappingFixedEvents => {
+                f.write_str("fixed events overlap within the planning week")
             }
         }
     }
@@ -116,6 +168,7 @@ struct Candidate<'a> {
     task: &'a Task,
     duration_minutes: i64,
     hard_deadline_offset: Option<i64>,
+    windows: Vec<(i64, i64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,6 +194,48 @@ impl WeeklyOptimizer {
         availability: &WeeklyAvailability,
         week_start: NaiveDate,
     ) -> Result<WeeklyPlan, OptimizerError> {
+        self.optimize_with_events(tasks, availability, week_start, &[])
+    }
+
+    /// Optimizes tasks around exact fixed-event reservations. Fixed events
+    /// associated with a quota also contribute their duration to that quota.
+    pub fn optimize_with_events(
+        &self,
+        tasks: &[Task],
+        availability: &WeeklyAvailability,
+        week_start: NaiveDate,
+        fixed_events: &[FixedEvent],
+    ) -> Result<WeeklyPlan, OptimizerError> {
+        self.optimize_with_planning_inputs(tasks, availability, week_start, fixed_events, &[])
+    }
+
+    pub fn optimize_with_planning_inputs(
+        &self,
+        tasks: &[Task],
+        availability: &WeeklyAvailability,
+        week_start: NaiveDate,
+        fixed_events: &[FixedEvent],
+        quotas: &[WorkQuota],
+    ) -> Result<WeeklyPlan, OptimizerError> {
+        self.optimize_with_policies_and_quotas(
+            tasks,
+            availability,
+            week_start,
+            fixed_events,
+            &[],
+            quotas,
+        )
+    }
+
+    pub fn optimize_with_policies_and_quotas(
+        &self,
+        tasks: &[Task],
+        availability: &WeeklyAvailability,
+        week_start: NaiveDate,
+        fixed_events: &[FixedEvent],
+        policies: &[AssociationPolicy],
+        quotas: &[WorkQuota],
+    ) -> Result<WeeklyPlan, OptimizerError> {
         if week_start.weekday() != chrono::Weekday::Mon {
             return Err(OptimizerError::WeekMustStartOnMonday);
         }
@@ -150,8 +245,7 @@ impl WeeklyOptimizer {
         let start_utc = local_boundary(zone, week_start.and_time(NaiveTime::MIN))?;
         let end_utc = local_boundary(zone, week_end.and_time(NaiveTime::MIN))?;
         let total_minutes = (end_utc - start_utc).num_minutes();
-        let free_windows = build_free_windows(start_utc, total_minutes, zone, availability);
-
+        validate_fixed_events(fixed_events, start_utc, end_utc)?;
         let mut candidates = Vec::new();
         let mut unscheduled = Vec::new();
         for task in tasks {
@@ -167,6 +261,24 @@ impl WeeklyOptimizer {
                         unscheduled.push(outcome(task, UnscheduledReason::NoEstimate));
                         continue;
                     };
+                    let policy = task.association_id().and_then(|id| {
+                        policies.iter().find(|policy| policy.association_id() == id)
+                    });
+                    let free_windows = resolve_candidate_windows(
+                        start_utc,
+                        total_minutes,
+                        zone,
+                        availability,
+                        policy,
+                        fixed_events,
+                    );
+                    if free_windows.is_empty() {
+                        unscheduled.push(outcome(
+                            task,
+                            UnscheduledReason::CannotFitWithinWeekAndHardDeadline,
+                        ));
+                        continue;
+                    }
                     let duration_minutes = ceil_duration_minutes(duration);
                     let hard_deadline_offset = task.deadline().and_then(|deadline| {
                         (deadline.kind() == DeadlineKind::Hard).then(|| {
@@ -189,6 +301,7 @@ impl WeeklyOptimizer {
                         task,
                         duration_minutes,
                         hard_deadline_offset,
+                        windows: free_windows,
                     });
                 }
             }
@@ -201,7 +314,7 @@ impl WeeklyOptimizer {
             current: Vec::new(),
             used: vec![false; candidates.len()],
         };
-        search_candidates(&candidates, &free_windows, 0, &mut search);
+        search_candidates(&candidates, 0, &mut search);
 
         let mut scheduled = search
             .best
@@ -222,7 +335,7 @@ impl WeeklyOptimizer {
             if search.best.iter().any(|item| item.candidate_index == index) {
                 continue;
             }
-            let reason = if can_fit(candidate, &free_windows, 0) {
+            let reason = if can_fit(candidate, 0) {
                 UnscheduledReason::LeftOutToMaximizeTaskCount
             } else {
                 UnscheduledReason::CannotFitWithinWeekAndHardDeadline
@@ -235,6 +348,19 @@ impl WeeklyOptimizer {
             time_zone: zone,
             scheduled,
             unscheduled,
+            fixed_events: fixed_events
+                .iter()
+                .filter(|event| event.start() < end_utc && event.end() > start_utc)
+                .cloned()
+                .collect(),
+            quota_progress: build_quota_progress(
+                quotas,
+                &candidates,
+                &search.best,
+                fixed_events,
+                start_utc,
+                end_utc,
+            ),
         })
     }
 }
@@ -283,17 +409,27 @@ fn local_boundary(zone: Tz, local: NaiveDateTime) -> Result<DateTime<Utc>, Optim
     Err(OptimizerError::InvalidLocalWeekBoundary)
 }
 
-fn build_free_windows(
+/// Resolves global availability, optional association policy, and fixed events
+/// into usable intervals before the branch-and-bound search begins.
+fn resolve_candidate_windows(
     start: DateTime<Utc>,
     total_minutes: i64,
     zone: Tz,
     availability: &WeeklyAvailability,
+    policy: Option<&AssociationPolicy>,
+    fixed_events: &[FixedEvent],
 ) -> Vec<(i64, i64)> {
     let mut windows = Vec::new();
     let mut open_at = None;
     for minute in 0..total_minutes {
         let local = (start + ChronoDuration::minutes(minute)).with_timezone(&zone);
-        let available = !availability.is_unavailable(local.date_naive(), local.time());
+        let instant = start + ChronoDuration::minutes(minute);
+        let reserved = fixed_events
+            .iter()
+            .any(|event| event.start() <= instant && instant < event.end());
+        let available = !reserved
+            && !availability.is_unavailable(local.date_naive(), local.time())
+            && policy.is_none_or(|policy| policy.is_allowed_at(local.date_naive(), local.time()));
         match (open_at, available) {
             (None, true) => open_at = Some(minute),
             (Some(begin), false) => {
@@ -309,8 +445,72 @@ fn build_free_windows(
     windows
 }
 
-fn can_fit(candidate: &Candidate<'_>, windows: &[(i64, i64)], after: i64) -> bool {
-    windows.iter().any(|&(start, end)| {
+fn validate_fixed_events(
+    events: &[FixedEvent],
+    week_start: DateTime<Utc>,
+    week_end: DateTime<Utc>,
+) -> Result<(), OptimizerError> {
+    let mut intervals = events
+        .iter()
+        .filter_map(|event| {
+            let start = event.start().max(week_start);
+            let end = event.end().min(week_end);
+            (start < end).then_some((start, end))
+        })
+        .collect::<Vec<_>>();
+    intervals.sort_unstable_by_key(|interval| interval.0);
+    if intervals.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+        return Err(OptimizerError::OverlappingFixedEvents);
+    }
+    Ok(())
+}
+
+fn build_quota_progress(
+    quotas: &[WorkQuota],
+    candidates: &[Candidate<'_>],
+    placements: &[Placement],
+    events: &[FixedEvent],
+    week_start: DateTime<Utc>,
+    week_end: DateTime<Utc>,
+) -> Vec<QuotaProgress> {
+    let mut event_time = std::collections::HashMap::<AssociationId, Duration>::new();
+    for event in events {
+        let Some(association_id) = event.association_id() else {
+            continue;
+        };
+        let start = event.start().max(week_start);
+        let end = event.end().min(week_end);
+        if start < end {
+            *event_time.entry(association_id).or_default() +=
+                Duration::from_secs((end - start).num_seconds() as u64);
+        }
+    }
+    let mut task_time = std::collections::HashMap::<AssociationId, Duration>::new();
+    for placement in placements {
+        let task = candidates[placement.candidate_index].task;
+        if let Some(association_id) = task.association_id() {
+            *task_time.entry(association_id).or_default() +=
+                task.estimated_duration().unwrap_or_default();
+        }
+    }
+    quotas
+        .iter()
+        .map(|quota| {
+            let association_id = quota.association_id();
+            QuotaProgress {
+                quota_id: quota.id(),
+                quota_name: quota.name().to_owned(),
+                association_id,
+                target: quota.target(),
+                event_time: event_time.get(&association_id).copied().unwrap_or_default(),
+                scheduled_task_time: task_time.get(&association_id).copied().unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+fn can_fit(candidate: &Candidate<'_>, after: i64) -> bool {
+    candidate.windows.iter().any(|&(start, end)| {
         let start = start.max(after);
         start + candidate.duration_minutes <= end
             && candidate
@@ -319,28 +519,22 @@ fn can_fit(candidate: &Candidate<'_>, windows: &[(i64, i64)], after: i64) -> boo
     })
 }
 
-fn earliest_placement(
-    candidate: &Candidate<'_>,
-    windows: &[(i64, i64)],
-    after: i64,
-) -> Option<(i64, i64)> {
-    windows.iter().find_map(|&(window_start, window_end)| {
-        let start = window_start.max(after);
-        let end = start + candidate.duration_minutes;
-        (end <= window_end
-            && candidate
-                .hard_deadline_offset
-                .is_none_or(|deadline| end <= deadline))
-        .then_some((start, end))
-    })
+fn earliest_placement(candidate: &Candidate<'_>, after: i64) -> Option<(i64, i64)> {
+    candidate
+        .windows
+        .iter()
+        .find_map(|&(window_start, window_end)| {
+            let start = window_start.max(after);
+            let end = start + candidate.duration_minutes;
+            (end <= window_end
+                && candidate
+                    .hard_deadline_offset
+                    .is_none_or(|deadline| end <= deadline))
+            .then_some((start, end))
+        })
 }
 
-fn search_candidates(
-    candidates: &[Candidate<'_>],
-    windows: &[(i64, i64)],
-    cursor: i64,
-    search: &mut Search,
-) {
+fn search_candidates(candidates: &[Candidate<'_>], cursor: i64, search: &mut Search) {
     if search.current.len() > search.best.len() {
         search.best.clone_from(&search.current);
     }
@@ -353,7 +547,7 @@ fn search_candidates(
         if search.used[index] {
             continue;
         }
-        let Some((start, end)) = earliest_placement(&candidates[index], windows, cursor) else {
+        let Some((start, end)) = earliest_placement(&candidates[index], cursor) else {
             continue;
         };
         search.used[index] = true;
@@ -362,7 +556,7 @@ fn search_candidates(
             start,
             end,
         });
-        search_candidates(candidates, windows, end, search);
+        search_candidates(candidates, end, search);
         search.current.pop();
         search.used[index] = false;
     }
@@ -371,7 +565,19 @@ fn search_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Deadline, Importance, Weekday};
+    use crate::domain::{
+        ActivityAssociation, AssociationWindowType, Deadline, FixedEvent, Importance, Weekday,
+        WorkQuota,
+    };
+    use chrono::TimeZone;
+
+    fn test_association_id() -> AssociationId {
+        AssociationId::from_uuid(uuid::Uuid::from_u128(1))
+    }
+
+    fn test_availability() -> WeeklyAvailability {
+        WeeklyAvailability::default()
+    }
 
     fn monday() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 10, 19).unwrap()
@@ -386,12 +592,13 @@ mod tests {
         if let Some((date, kind)) = due {
             task.set_deadline(Some(Deadline::new(date, kind)));
         }
+        task.set_association_id(Some(test_association_id()));
         task
     }
 
     #[test]
     fn chooses_more_short_tasks_over_one_long_task() {
-        let mut availability = WeeklyAvailability::default();
+        let mut availability = test_availability();
         for day in Weekday::ALL.into_iter().skip(1) {
             availability.add_all_day_off(day);
         }
@@ -417,7 +624,7 @@ mod tests {
     #[test]
     fn hard_deadlines_limit_placement_but_soft_deadlines_do_not() {
         let monday = monday();
-        let mut availability = WeeklyAvailability::default();
+        let mut availability = test_availability();
         availability.add_all_day_off(Weekday::Tuesday);
         let due_monday = task("Hard", 60, Some((monday, DeadlineKind::Hard)));
         let soft_monday = task("Soft", 60, Some((monday, DeadlineKind::Soft)));
@@ -428,8 +635,149 @@ mod tests {
     }
 
     #[test]
-    fn reports_individually_infeasible_and_missing_estimate_tasks() {
+    fn starts_task_at_the_unavailable_interval_end() {
+        let mut availability = test_availability();
+        availability
+            .add_unavailable_period(Weekday::Monday, time(0, 0), time(8, 0))
+            .unwrap();
+        let plan = WeeklyOptimizer
+            .optimize(&[task("Morning task", 30, None)], &availability, monday())
+            .unwrap();
+
+        let local_start = plan.scheduled()[0]
+            .start()
+            .with_timezone(&availability.time_zone());
+        assert_eq!(local_start.time(), time(8, 0));
+    }
+
+    #[test]
+    fn fixed_work_event_blocks_time_and_credits_quota_once() {
+        let week = monday();
         let mut availability = WeeklyAvailability::default();
+        for day in Weekday::ALL {
+            availability.add_all_day_off(day);
+        }
+        availability.remove_unavailable_period(Weekday::Wednesday, 0);
+        availability
+            .add_unavailable_period(Weekday::Wednesday, time(0, 0), time(9, 0))
+            .unwrap();
+        let zone = availability.time_zone();
+        let meeting_date = week + ChronoDuration::days(2);
+        let meeting_start = zone
+            .from_local_datetime(&meeting_date.and_time(time(9, 0)))
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let meeting_end = zone
+            .from_local_datetime(&meeting_date.and_time(time(10, 30)))
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let association = ActivityAssociation::new("Work").unwrap();
+        let association_id = association.id();
+        let quota = WorkQuota::new(
+            "Weekly work",
+            association_id,
+            Duration::from_secs(30 * 3600),
+        )
+        .unwrap();
+        let mut work = task("Work session", 30, None);
+        work.set_association_id(Some(association_id));
+        let meeting = FixedEvent::new(
+            "In-person work meeting",
+            meeting_start,
+            meeting_end,
+            Some(association_id),
+        )
+        .unwrap();
+
+        let plan = WeeklyOptimizer
+            .optimize_with_planning_inputs(
+                &[work],
+                &availability,
+                week,
+                &[meeting],
+                std::slice::from_ref(&quota),
+            )
+            .unwrap();
+        let session_start = plan.scheduled()[0].start().with_timezone(&zone);
+
+        assert_eq!(session_start.time(), time(10, 30));
+        assert_eq!(plan.quota_progress().len(), 1);
+        assert_eq!(
+            plan.quota_progress()[0].event_time(),
+            Duration::from_secs(90 * 60)
+        );
+        assert_eq!(
+            plan.quota_progress()[0].scheduled_task_time(),
+            Duration::from_secs(30 * 60)
+        );
+        assert_eq!(
+            plan.quota_progress()[0].total(),
+            Duration::from_secs(2 * 3600)
+        );
+        assert_eq!(
+            plan.quota_progress()[0].remaining(),
+            Duration::from_secs(28 * 3600)
+        );
+        assert_eq!(plan.fixed_events().len(), 1);
+    }
+
+    #[test]
+    fn category_event_blocks_time_without_adding_quota_credit() {
+        let week = monday();
+        let availability = test_availability();
+        let zone = availability.time_zone();
+        let local_start = week.and_hms_opt(9, 0, 0).unwrap();
+        let start = zone
+            .from_local_datetime(&local_start)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = start + ChronoDuration::minutes(60);
+        let event_association = ActivityAssociation::new("Class").unwrap();
+        let work_association = ActivityAssociation::new("Work").unwrap();
+        let quota = WorkQuota::new(
+            "Weekly work",
+            work_association.id(),
+            Duration::from_secs(30 * 3600),
+        )
+        .unwrap();
+        let event = FixedEvent::new("Class", start, end, Some(event_association.id())).unwrap();
+        let plan = WeeklyOptimizer
+            .optimize_with_planning_inputs(&[], &availability, week, &[event], &[quota])
+            .unwrap();
+        assert_eq!(plan.quota_progress()[0].event_time(), Duration::ZERO);
+        assert_eq!(plan.fixed_events().len(), 1);
+    }
+
+    #[test]
+    fn reports_overlapping_fixed_events_as_infeasible() {
+        let week = monday();
+        let start = Utc.with_ymd_and_hms(2026, 10, 19, 13, 0, 0).unwrap();
+        let first =
+            FixedEvent::new("First", start, start + ChronoDuration::minutes(60), None).unwrap();
+        let second = FixedEvent::new(
+            "Second",
+            start + ChronoDuration::minutes(30),
+            start + ChronoDuration::minutes(90),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            WeeklyOptimizer.optimize_with_events(
+                &[],
+                &WeeklyAvailability::default(),
+                week,
+                &[first, second]
+            ),
+            Err(OptimizerError::OverlappingFixedEvents)
+        );
+    }
+
+    #[test]
+    fn reports_individually_infeasible_and_missing_estimate_tasks() {
+        let mut availability = test_availability();
         for day in Weekday::ALL {
             availability.add_all_day_off(day);
         }
@@ -451,10 +799,103 @@ mod tests {
     }
 
     #[test]
+    fn optional_association_policy_restricts_time_but_absence_is_unrestricted() {
+        let week = monday();
+        let association = ActivityAssociation::new("Research").unwrap();
+        let association_id = association.id();
+        let availability = WeeklyAvailability::default();
+        let mut policy = AssociationPolicy::new(association_id);
+        policy
+            .add_window(
+                AssociationWindowType::HardAllowed,
+                Weekday::Monday,
+                time(9, 0),
+                time(12, 0),
+            )
+            .unwrap();
+        policy
+            .add_window(
+                AssociationWindowType::HardForbidden,
+                Weekday::Monday,
+                time(10, 0),
+                time(11, 0),
+            )
+            .unwrap();
+        let mut one_hour = task("One hour", 60, None);
+        one_hour.set_association_id(Some(association_id));
+        let mut two_hours = task("Two hours", 120, None);
+        two_hours.set_association_id(Some(association_id));
+        let mut unassociated = task("Unassociated", 30, None);
+        unassociated.set_association_id(None);
+        let plan = WeeklyOptimizer
+            .optimize_with_policies_and_quotas(
+                &[one_hour, two_hours, unassociated],
+                &availability,
+                week,
+                &[],
+                &[policy],
+                &[],
+            )
+            .unwrap();
+
+        assert_eq!(plan.scheduled_count(), 2);
+        assert!(plan
+            .scheduled()
+            .iter()
+            .any(|item| item.title() == "One hour"));
+        assert!(plan
+            .scheduled()
+            .iter()
+            .any(|item| item.title() == "Unassociated"));
+        assert!(plan.unscheduled().iter().any(|item| {
+            item.title() == "Two hours"
+                && item.reason() == UnscheduledReason::CannotFitWithinWeekAndHardDeadline
+        }));
+    }
+
+    #[test]
+    fn fixed_event_blocks_tasks_in_other_associations_too() {
+        let week = monday();
+        let work = ActivityAssociation::new("Work").unwrap();
+        let personal = ActivityAssociation::new("Personal").unwrap();
+        let mut availability = WeeklyAvailability::default();
+        availability
+            .add_unavailable_period(Weekday::Monday, time(0, 0), time(9, 0))
+            .unwrap();
+        availability
+            .add_unavailable_period(Weekday::Monday, time(12, 0), time(23, 59))
+            .unwrap();
+        let zone = availability.time_zone();
+        let date_time = week.and_time(time(9, 0));
+        let start = zone
+            .from_local_datetime(&date_time)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let event = FixedEvent::new(
+            "Personal appointment",
+            start,
+            start + ChronoDuration::hours(1),
+            Some(personal.id()),
+        )
+        .unwrap();
+        let mut task = task("Work task", 60, None);
+        task.set_association_id(Some(work.id()));
+
+        let plan = WeeklyOptimizer
+            .optimize_with_events(&[task], &availability, week, &[event])
+            .unwrap();
+        assert_eq!(
+            plan.scheduled()[0].start().with_timezone(&zone).time(),
+            time(10, 0)
+        );
+    }
+
+    #[test]
     fn rejects_non_monday_horizon() {
         let tuesday = monday() + ChronoDuration::days(1);
         assert_eq!(
-            WeeklyOptimizer.optimize(&[], &WeeklyAvailability::default(), tuesday),
+            WeeklyOptimizer.optimize(&[], &test_availability(), tuesday),
             Err(OptimizerError::WeekMustStartOnMonday)
         );
     }

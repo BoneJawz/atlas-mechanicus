@@ -1,3 +1,4 @@
+use super::AssociationId;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -129,6 +130,7 @@ pub struct Task {
     commitment: CommitmentLevel,
     deadline: Option<Deadline>,
     estimated_duration: Option<Duration>,
+    association_id: Option<AssociationId>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -142,6 +144,7 @@ pub(crate) struct RestoredTask {
     pub commitment: CommitmentLevel,
     pub deadline: Option<Deadline>,
     pub estimated_duration: Option<Duration>,
+    pub association_id: Option<AssociationId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -160,6 +163,7 @@ impl Task {
             commitment: CommitmentLevel::Required,
             deadline: None,
             estimated_duration: None,
+            association_id: None,
             created_at: now,
             updated_at: now,
         })
@@ -184,6 +188,7 @@ impl Task {
             commitment: restored.commitment,
             deadline: restored.deadline,
             estimated_duration: restored.estimated_duration,
+            association_id: restored.association_id,
             created_at: restored.created_at,
             updated_at: restored.updated_at,
         })
@@ -219,6 +224,10 @@ impl Task {
 
     pub const fn estimated_duration(&self) -> Option<Duration> {
         self.estimated_duration
+    }
+
+    pub const fn association_id(&self) -> Option<AssociationId> {
+        self.association_id
     }
 
     pub fn created_at(&self) -> &DateTime<Utc> {
@@ -268,6 +277,11 @@ impl Task {
         self.estimated_duration = duration;
         self.touch();
         Ok(())
+    }
+
+    pub fn set_association_id(&mut self, association_id: Option<AssociationId>) {
+        self.association_id = association_id;
+        self.touch();
     }
 
     fn touch(&mut self) {
