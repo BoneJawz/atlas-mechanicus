@@ -40,9 +40,10 @@ Prefer clear, strongly typed Rust code over abstraction-heavy designs.
 
 Atlas Mechanicus will eventually distinguish between:
 
-- hard deadlines
-- soft deadlines
-- optional tasks
+- required and optional commitment levels
+- hard and soft deadline kinds
+
+Commitment and deadline kind are separate; either commitment level may have a deadline.
 
 Urgency should eventually be computed from available time, remaining work, and constraints rather than entered manually.
 
@@ -65,8 +66,13 @@ The scheduler should eventually consider human workload and recovery in addition
 
 ## Current Milestone
 
-Define the core domain model.
+Build the inputs for the first deterministic weekly scheduling slice.
 
-Do not implement scheduling yet.
+- Task deadlines are calendar dates with hard or soft kinds.
+- Users can configure recurring weekly unavailable periods in one IANA time zone.
+- Store and display unavailable time as sorted, merged daily ranges; split overnight input at midnight.
+- Keep the existing simple terminal interface and local JSON persistence.
+- Preserve existing saved tasks when changing the storage format.
+- The next scheduling step will use a Monday-through-Sunday week, keep tasks indivisible, and maximize the number of fully scheduled tasks.
 
-The first domain object to design will be `Task`.
+Do not add agent orchestration, calendar integrations, one-off availability exceptions, task splitting, or human workload optimization in this milestone.

@@ -14,6 +14,24 @@ Quick capture should be easy.
 
 The internal task representation may contain significantly more information than the user manually provides.
 
+### Multi-Agent Coordination and Conflict Resolution
+
+Atlas Mechanicus will support overlapping agent capabilities while maintaining explicit ownership of shared resources.
+
+Agents may independently generate recommendations, estimates, and plans. However, an agent's expertise does not automatically grant authority to modify shared system state.
+
+Each shared resource will have a designated authoritative service or owner. Agents will submit structured proposals for changes outside their authority.
+
+Atlas Core will coordinate proposal validation, permission checks, conflict detection, and escalation. Domain-specific services will remain responsible for executing authorized changes.
+
+Conflicting recommendations will be evaluated using their assumptions, evidence, uncertainty, relevant constraints, and user preferences. The system will not automatically average conflicting estimates or allow one specialist to override another solely because of its identity.
+
+When conflicts cannot be resolved reliably, or when a resolution would significantly alter user commitments or preferences, Atlas will request user confirmation.
+
+All accepted changes should be traceable to their source, rationale, and approval history.
+
+This coordination model is a future architectural requirement and is not part of the initial Task domain-model milestone.
+
 ## Initial Domain Objects
 
 Planned initial objects:
@@ -26,4 +44,31 @@ Planned initial objects:
 
 The first object to design is `Task`.
 
-No scheduling implementation has been approved yet.
+The first scheduling slice will be a deterministic Monday-through-Sunday plan
+based on task estimates, calendar-date deadlines, and recurring weekly
+unavailable periods supplied by the user. Deadlines are due dates in the
+configured time zone; time-of-day cutoffs are deferred. Unavailable periods
+repeat each week and may cover a whole day or a local-time interval, including
+an interval that crosses midnight. Stored unavailable time is normalized into
+sorted, merged minute ranges for each weekday, so an overnight interval is
+split at midnight and overlapping or adjacent ranges are combined. One-off
+exceptions are deferred.
+
+The planned optimizer will keep each task within one indivisible work period
+and maximize the number of fully scheduled tasks. Free time is treated as
+eligible calendar time only, not as a claim of cognitive capacity.
+
+## Shared Task Domain Boundary
+
+`Task` describes accepted work and its constraints. It is independent of the
+Personal Assistant and any specialist agent. It does not contain scheduling
+assignments, agent identity, recommendations, or orchestration state.
+
+Future provenance records should identify the task by `TaskId` and identify the
+affected field, such as `estimated_duration`. A proposal and its source,
+rationale, and approval history belong in a separate record. The value in
+`Task` represents the accepted value, not an agent's unaccepted estimate.
+
+Future parent/subtask and dependency relationships should refer to `TaskId`;
+they should not embed recursive `Task` values. Scheduled start times and
+schedule blocks belong in separate scheduling types.

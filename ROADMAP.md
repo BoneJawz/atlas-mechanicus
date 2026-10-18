@@ -1,20 +1,24 @@
 # Atlas Mechanicus Roadmap
 
-## Phase 1 — Domain Model
+## Phase 1 — Core Domain Model
 
-1. Define `Task`
-2. Define `Event`
-3. Define `Availability`
-4. Define `ScheduleBlock`
-5. Define `DayState`
+1. Define `Task` and shared domain types
+2. Define recurring weekly availability
+3. Define `ScheduleBlock` and `DayState`
 
-## Phase 2 — Persistence
+## Phase 2 — Persistence and Terminal Workflow
 
-TBD
+1. Persist tasks and weekly availability locally
+2. Support task creation, listing, editing, and removal in the terminal
 
-## Phase 3 — Scheduling
+## Phase 3 — Weekly Calendar Scheduling
 
-TBD
+1. Represent task deadlines as calendar dates — current
+2. Let the user configure an IANA time zone and recurring weekly unavailable periods — current
+3. Generate a Monday-through-Sunday schedule
+4. Maximize the number of fully scheduled tasks; keep each task within one work period
+
+One-off unavailable dates, task splitting, external calendar integrations, and human workload optimization remain later work.
 
 ## Phase 4 — Human Workload Model
 
