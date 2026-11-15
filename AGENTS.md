@@ -66,7 +66,16 @@ The scheduler should eventually consider human workload and recovery in addition
 
 ## Current Milestone
 
-Build an independent deterministic weekly optimizer and its planning inputs.
+Separate shared Atlas Core capabilities from specialist-owned domains, and
+begin the Personal Trainer's workout record model.
+
+- Shared task, calendar, scheduling, and core persistence modules live under `src/atlas_core/`.
+- Specialist-specific records live under `src/specialists/<specialist>/` and do not depend on the terminal interface.
+- Atlas Core owns schedule facts; Personal Trainer owns workout details. Use explicit read-only inputs for shared context rather than direct cross-module mutation.
+- Keep workout records in a specialist-owned persistence boundary; do not mix them into task storage.
+- Keep existing planning behavior intact while establishing the new module boundaries.
+
+The weekly optimizer and its planning inputs remain part of Atlas Core.
 
 - Task deadlines are calendar dates with hard or soft kinds.
 - Users can configure recurring weekly hard-allowed and hard-forbidden windows per user-defined association in one IANA time zone.
@@ -75,12 +84,13 @@ Build an independent deterministic weekly optimizer and its planning inputs.
 - Users can add and remove date-specific fixed events in the terminal and associate them with a user-defined activity association.
 - Users can define date-specific flexible events with a strict time window and a duration in 30-minute increments; the optimizer chooses local half-hour start times.
 - Preserve existing saved tasks when changing the storage format.
-- The weekly optimizer accepts task, availability, and week data as inputs, keeps tasks indivisible, and maximizes the number of fully scheduled tasks.
-- Users define activity associations and weekly quotas; tasks and fixed events can each link to one association.
+- The weekly optimizer accepts task, availability, and week data as inputs, keeps tasks indivisible, prioritizes placing flexible events, then maximizes the number of fully scheduled tasks.
+- Users define activity associations and weekly quotas; tasks and events can each link to one association.
 - Tasks may have no association or one primary association; association policy is optional. Fixed events block every association.
 - Flexible events may have no association or one association; their windows obey global availability and the selected association policy, and scheduled intervals block all other work.
 - Report tasks that cannot fit individually separately from tasks left out by conflicts with the selected plan.
-- Report quota progress using associated fixed-event time and scheduled task estimates; quota targets do not yet create schedulable work.
+- Report quota progress using associated fixed- and scheduled flexible-event time and scheduled task estimates; quota targets do not yet create schedulable work.
 - Prioritize the number of flexible events placed, then maximize fully scheduled task count; report events that cannot fit or conflict with other selected flexible events.
+- Personal Trainer records completed workouts with exercises, sets, repetitions, optional load in pounds or kilograms, rest, body mass, and heart rate; keep its data in a separate specialist-owned store.
 
 Do not add agent orchestration, calendar integrations, one-off availability exceptions, recurring flexible events, task splitting, or human workload optimization in this milestone.

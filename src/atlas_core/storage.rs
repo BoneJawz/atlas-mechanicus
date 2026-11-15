@@ -7,8 +7,8 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::task::RestoredTask;
-use crate::domain::{
+use super::domain::task::RestoredTask;
+use super::domain::{
     ActivityAssociation, AssociationError, AssociationId, AssociationPolicy, AvailabilityError,
     CommitmentLevel, DailyTimeRange, Deadline, DeadlineKind, FixedEvent, FixedEventError,
     FlexibleEvent, FlexibleEventError, FlexibleEventId, Importance, QuotaId, Task, TaskError,

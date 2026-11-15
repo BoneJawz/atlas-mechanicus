@@ -2,9 +2,34 @@
 
 ## Current Scope
 
-Atlas Mechanicus is currently focused only on the personal-assistant and scheduling component.
+Atlas Mechanicus is being organized into shared Atlas Core capabilities and
+domain-specific specialists. The current specialists are the Personal
+Assistant workflow and Personal Trainer; a Chef specialist is a future
+capability.
 
-Future agent concepts such as teacher, aerospace engineer, and researcher are intentionally out of scope.
+## Source Boundaries
+
+- `src/atlas_core/` owns shared tasks, calendar events, availability,
+  scheduling, and their persistence.
+- `src/specialists/personal_trainer/` owns workout-specific records such as
+  exercises, sets, repetitions, rest periods, and training measurements.
+- `PersonalTrainerStore` persists those records separately from Atlas Core's
+  task and planning store.
+- `src/terminal.rs` is the current user interface. It calls the core and
+  specialist interfaces and does not own their domain rules.
+
+Atlas Core owns the shared fact that time is reserved for a gym session. The
+Personal Trainer owns the details of what happens during that session. A
+specialist may receive read-only calendar context through explicit inputs; it
+does not directly own or mutate shared calendar data. Workout data should have
+its own persistence boundary rather than being added to the task store.
+The initial trainer model records completed sessions. Exercise sets record
+repetitions, optional load in pounds or kilograms, and optional rest after the
+set. Session metrics initially include body mass and heart rate. Routine
+templates and links to specific scheduled-event identities are deferred.
+
+Future specialist concepts such as teacher, aerospace engineer, and researcher
+are intentionally out of scope until their domains are defined.
 
 ## Core Design Principle
 

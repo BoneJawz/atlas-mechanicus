@@ -10,7 +10,7 @@ use chrono::{
 use chrono_tz::Tz;
 use std::time::Duration;
 
-use crate::domain::{
+use super::domain::{
     AssociationId, AssociationPolicy, DeadlineKind, FixedEvent, FlexibleEvent, FlexibleEventId,
     QuotaId, Task, TaskId, TaskStatus, WeeklyAvailability, WorkQuota,
 };

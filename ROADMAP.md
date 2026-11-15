@@ -27,3 +27,10 @@ Enforcing quota targets through generated or splittable work sessions, recurring
 ## Phase 4 — Human Workload Model
 
 TBD
+
+## Phase 5 — Specialist Domains
+
+1. Separate Atlas Core modules from specialist-owned modules — current
+2. Define and persist Personal Trainer workout records and training metrics — current
+3. Pass relevant scheduled gym-session context to Personal Trainer as a read-only input
+4. Define Chef-owned food and nutrition records
