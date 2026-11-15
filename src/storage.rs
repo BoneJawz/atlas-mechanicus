@@ -11,11 +11,11 @@ use crate::domain::task::RestoredTask;
 use crate::domain::{
     ActivityAssociation, AssociationError, AssociationId, AssociationPolicy, AvailabilityError,
     CommitmentLevel, DailyTimeRange, Deadline, DeadlineKind, FixedEvent, FixedEventError,
-    Importance, QuotaId, Task, TaskError, TaskId, TaskStatus, Weekday, WeeklyAvailability,
-    WorkQuota,
+    FlexibleEvent, FlexibleEventError, FlexibleEventId, Importance, QuotaId, Task, TaskError,
+    TaskId, TaskStatus, Weekday, WeeklyAvailability, WorkQuota,
 };
 
-const STORE_VERSION: u32 = 8;
+const STORE_VERSION: u32 = 9;
 
 /// A small JSON-backed task store. Its file can be copied to transfer tasks.
 #[derive(Debug)]
@@ -25,6 +25,7 @@ pub struct TaskStore {
     weekly_availability: WeeklyAvailability,
     association_policies: Vec<AssociationPolicy>,
     fixed_events: Vec<FixedEvent>,
+    flexible_events: Vec<FlexibleEvent>,
     associations: Vec<ActivityAssociation>,
     quotas: Vec<WorkQuota>,
 }
@@ -40,6 +41,7 @@ impl TaskStore {
                 weekly_availability: WeeklyAvailability::default(),
                 association_policies: Vec::new(),
                 fixed_events: Vec::new(),
+                flexible_events: Vec::new(),
                 associations: Vec::new(),
                 quotas: Vec::new(),
             });
@@ -53,7 +55,7 @@ impl TaskStore {
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| invalid_data("Task store has no valid version."))?;
 
-        let (tasks, mut weekly_availability, fixed_events, associations, quotas, association_policies) = match version {
+        let (tasks, mut weekly_availability, fixed_events, associations, quotas, association_policies, flexible_events) = match version {
             1 => {
                 let legacy: LegacyStoreFile = serde_json::from_value(value)
                     .map_err(|error| invalid_data(format!("Could not read task store: {error}")))?;
@@ -63,7 +65,7 @@ impl TaskStore {
                     .into_iter()
                     .map(|task| migrate_legacy_task(task, weekly_availability.time_zone()))
                     .collect::<io::Result<Vec<_>>>()?;
-                (tasks, weekly_availability, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                (tasks, weekly_availability, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
             2 => {
                 let previous: StoreFileV2 = serde_json::from_value(value)
@@ -74,7 +76,7 @@ impl TaskStore {
                     .into_iter()
                     .map(|task| migrate_v2_task(task, weekly_availability.time_zone()))
                     .collect::<io::Result<Vec<_>>>()?;
-                (tasks, weekly_availability, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                (tasks, weekly_availability, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
             3 => {
                 let previous: StoreFileV3 = serde_json::from_value(value)
@@ -95,14 +97,14 @@ impl TaskStore {
                     .into_iter()
                     .map(Task::try_from)
                     .collect::<io::Result<Vec<_>>>()?;
-                (tasks, availability, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                (tasks, availability, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
             4 => {
                 let previous: StoreFileV4 = serde_json::from_value(value)
                     .map_err(|error| invalid_data(format!("Could not read task store: {error}")))?;
                 previous.weekly_availability.validate().map_err(availability_error)?;
                 let tasks = previous.tasks.into_iter().map(Task::try_from).collect::<io::Result<Vec<_>>>()?;
-                (tasks, previous.weekly_availability, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                (tasks, previous.weekly_availability, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
             5 => {
                 let previous: StoreFileV5 = serde_json::from_value(value)
@@ -117,7 +119,7 @@ impl TaskStore {
                     let association_id = name.map(|name| association_for_legacy_name(name, &mut associations)).transpose()?;
                     FixedEvent::new(event.title, event.start, event.end, association_id).map_err(fixed_event_error)
                 }).collect::<io::Result<Vec<_>>>()?;
-                (tasks, previous.weekly_availability, fixed_events, associations, Vec::new(), Vec::new())
+                (tasks, previous.weekly_availability, fixed_events, associations, Vec::new(), Vec::new(), Vec::new())
             }
             6 => {
                 let previous: StoreFileV6 = serde_json::from_value(value)
@@ -135,7 +137,7 @@ impl TaskStore {
                 let associations = previous.associations.into_iter().map(TryInto::try_into).collect::<io::Result<Vec<_>>>()?;
                 let quotas = previous.quotas.into_iter().map(TryInto::try_into).collect::<io::Result<Vec<_>>>()?;
                 validate_associations(&tasks, &fixed_events, &associations, &quotas)?;
-                (tasks, previous.weekly_availability, fixed_events, associations, quotas, Vec::new())
+                (tasks, previous.weekly_availability, fixed_events, associations, quotas, Vec::new(), Vec::new())
             }
             7 => {
                 let previous: StoreFileV7 = serde_json::from_value(value)
@@ -155,9 +157,9 @@ impl TaskStore {
                     )
                 }).collect::<Vec<_>>();
                 validate_policies(&policies, &associations)?;
-                (tasks, weekly_availability, fixed_events, associations, quotas, policies)
+                (tasks, weekly_availability, fixed_events, associations, quotas, policies, Vec::new())
             }
-            version if version == STORE_VERSION as u64 => {
+            8 => {
                 let current: StoreFileV8 = serde_json::from_value(value)
                     .map_err(|error| invalid_data(format!("Could not read task store: {error}")))?;
                 current.weekly_availability.validate().map_err(availability_error)?;
@@ -167,11 +169,25 @@ impl TaskStore {
                 let quotas = current.quotas.into_iter().map(TryInto::try_into).collect::<io::Result<Vec<_>>>()?;
                 validate_associations(&tasks, &fixed_events, &associations, &quotas)?;
                 validate_policies(&current.association_policies, &associations)?;
-                (tasks, current.weekly_availability, fixed_events, associations, quotas, current.association_policies)
+                (tasks, current.weekly_availability, fixed_events, associations, quotas, current.association_policies, Vec::new())
+            }
+            version if version == STORE_VERSION as u64 => {
+                let current: StoreFileV9 = serde_json::from_value(value)
+                    .map_err(|error| invalid_data(format!("Could not read task store: {error}")))?;
+                current.weekly_availability.validate().map_err(availability_error)?;
+                let tasks = current.tasks.into_iter().map(Task::try_from).collect::<io::Result<Vec<_>>>()?;
+                let fixed_events = current.fixed_events.into_iter().map(TryInto::try_into).collect::<io::Result<Vec<_>>>()?;
+                let flexible_events = current.flexible_events.into_iter().map(TryInto::try_into).collect::<io::Result<Vec<_>>>()?;
+                let associations = current.associations.into_iter().map(TryInto::try_into).collect::<io::Result<Vec<_>>>()?;
+                let quotas = current.quotas.into_iter().map(TryInto::try_into).collect::<io::Result<Vec<_>>>()?;
+                validate_associations(&tasks, &fixed_events, &associations, &quotas)?;
+                validate_flexible_event_associations(&flexible_events, &associations)?;
+                validate_policies(&current.association_policies, &associations)?;
+                (tasks, current.weekly_availability, fixed_events, associations, quotas, current.association_policies, flexible_events)
             }
             other => {
                 return Err(invalid_data(format!(
-                "Unsupported task store version {other} (supported: 1, 2, 3, 4, 5, 6, and {STORE_VERSION})."
+                "Unsupported task store version {other} (supported versions: 1 through {STORE_VERSION})."
             )))
             }
         };
@@ -187,6 +203,7 @@ impl TaskStore {
             weekly_availability,
             association_policies,
             fixed_events,
+            flexible_events,
             associations,
             quotas,
         })
@@ -245,6 +262,10 @@ impl TaskStore {
         &self.fixed_events
     }
 
+    pub fn flexible_events(&self) -> &[FlexibleEvent] {
+        &self.flexible_events
+    }
+
     pub fn associations(&self) -> &[ActivityAssociation] {
         &self.associations
     }
@@ -284,6 +305,10 @@ impl TaskStore {
             .any(|task| task.association_id() == Some(id))
             || self
                 .fixed_events
+                .iter()
+                .any(|event| event.association_id() == Some(id))
+            || self
+                .flexible_events
                 .iter()
                 .any(|event| event.association_id() == Some(id))
             || self.quotas.iter().any(|quota| quota.association_id() == id)
@@ -359,6 +384,59 @@ impl TaskStore {
         let removed = self.fixed_events.remove(index);
         if let Err(error) = self.save() {
             self.fixed_events.insert(index, removed);
+            return Err(error);
+        }
+        Ok(removed)
+    }
+
+    pub fn insert_flexible_event(&mut self, event: FlexibleEvent) -> io::Result<()> {
+        self.ensure_known_association(event.association_id())?;
+        if self
+            .flexible_events
+            .iter()
+            .any(|stored| stored.id() == event.id())
+        {
+            return Err(invalid_data(
+                "A flexible event with that ID already exists.",
+            ));
+        }
+        self.flexible_events.push(event);
+        if let Err(error) = self.save() {
+            self.flexible_events.pop();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn update_flexible_event(&mut self, index: usize, event: FlexibleEvent) -> io::Result<()> {
+        self.ensure_known_association(event.association_id())?;
+        let Some(previous) = self.flexible_events.get_mut(index) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Flexible event was not found.",
+            ));
+        };
+        if previous.id() != event.id() {
+            return Err(invalid_data("A flexible event's ID cannot be changed."));
+        }
+        let previous = std::mem::replace(previous, event);
+        if let Err(error) = self.save() {
+            self.flexible_events[index] = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn remove_flexible_event(&mut self, index: usize) -> io::Result<FlexibleEvent> {
+        if index >= self.flexible_events.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Flexible event was not found.",
+            ));
+        }
+        let removed = self.flexible_events.remove(index);
+        if let Err(error) = self.save() {
+            self.flexible_events.insert(index, removed);
             return Err(error);
         }
         Ok(removed)
@@ -502,7 +580,7 @@ impl TaskStore {
             fs::create_dir_all(parent)?;
         }
 
-        let stored = StoreFileV8 {
+        let stored = StoreFileV9 {
             version: STORE_VERSION,
             tasks: self.tasks.iter().map(StoredTask::from).collect(),
             weekly_availability: self.weekly_availability.clone(),
@@ -511,6 +589,11 @@ impl TaskStore {
                 .fixed_events
                 .iter()
                 .map(StoredFixedEventV6::from)
+                .collect(),
+            flexible_events: self
+                .flexible_events
+                .iter()
+                .map(StoredFlexibleEvent::from)
                 .collect(),
             associations: self
                 .associations
@@ -540,6 +623,61 @@ struct StoreFileV6 {
     fixed_events: Vec<StoredFixedEventV6>,
     associations: Vec<StoredAssociation>,
     quotas: Vec<StoredQuota>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoreFileV9 {
+    version: u32,
+    tasks: Vec<StoredTask>,
+    weekly_availability: WeeklyAvailability,
+    association_policies: Vec<AssociationPolicy>,
+    fixed_events: Vec<StoredFixedEventV6>,
+    flexible_events: Vec<StoredFlexibleEvent>,
+    associations: Vec<StoredAssociation>,
+    quotas: Vec<StoredQuota>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredFlexibleEvent {
+    id: Uuid,
+    title: String,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+    duration_minutes: u64,
+    association_id: Option<Uuid>,
+}
+
+impl From<&FlexibleEvent> for StoredFlexibleEvent {
+    fn from(event: &FlexibleEvent) -> Self {
+        Self {
+            id: event.id().as_uuid(),
+            title: event.title().to_owned(),
+            window_start: event.window_start(),
+            window_end: event.window_end(),
+            duration_minutes: event.duration().as_secs() / 60,
+            association_id: event.association_id().map(AssociationId::as_uuid),
+        }
+    }
+}
+
+impl TryFrom<StoredFlexibleEvent> for FlexibleEvent {
+    type Error = io::Error;
+
+    fn try_from(stored: StoredFlexibleEvent) -> Result<Self, Self::Error> {
+        let duration_seconds = stored
+            .duration_minutes
+            .checked_mul(60)
+            .ok_or_else(|| invalid_data("Invalid flexible event duration in task store."))?;
+        FlexibleEvent::restore(
+            FlexibleEventId::from_uuid(stored.id),
+            stored.title,
+            stored.window_start,
+            stored.window_end,
+            Duration::from_secs(duration_seconds),
+            stored.association_id.map(AssociationId::from_uuid),
+        )
+        .map_err(flexible_event_error)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1006,6 +1144,25 @@ fn validate_associations(
     Ok(())
 }
 
+fn validate_flexible_event_associations(
+    events: &[FlexibleEvent],
+    associations: &[ActivityAssociation],
+) -> io::Result<()> {
+    let ids = associations
+        .iter()
+        .map(|item| item.id())
+        .collect::<std::collections::HashSet<_>>();
+    let mut event_ids = std::collections::HashSet::with_capacity(events.len());
+    if events.iter().any(|event| {
+        !event_ids.insert(event.id()) || event.association_id().is_some_and(|id| !ids.contains(&id))
+    }) {
+        return Err(invalid_data(
+            "Flexible events contain duplicate IDs or reference an unknown association.",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_policies(
     policies: &[AssociationPolicy],
     associations: &[ActivityAssociation],
@@ -1043,6 +1200,10 @@ fn availability_error(error: AvailabilityError) -> io::Error {
 
 fn fixed_event_error(error: FixedEventError) -> io::Error {
     invalid_data(format!("Invalid stored fixed event: {error}"))
+}
+
+fn flexible_event_error(error: FlexibleEventError) -> io::Error {
+    invalid_data(format!("Invalid flexible event: {error}"))
 }
 
 fn association_error(error: AssociationError) -> io::Error {

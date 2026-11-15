@@ -5,14 +5,14 @@
 
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
-    Utc,
+    Timelike, Utc,
 };
 use chrono_tz::Tz;
 use std::time::Duration;
 
 use crate::domain::{
-    AssociationId, AssociationPolicy, DeadlineKind, FixedEvent, QuotaId, Task, TaskId, TaskStatus,
-    WeeklyAvailability, WorkQuota,
+    AssociationId, AssociationPolicy, DeadlineKind, FixedEvent, FlexibleEvent, FlexibleEventId,
+    QuotaId, Task, TaskId, TaskStatus, WeeklyAvailability, WorkQuota,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -24,6 +24,55 @@ pub struct ScheduledTask {
     title: String,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduledFlexibleEvent {
+    event_id: FlexibleEventId,
+    title: String,
+    association_id: Option<AssociationId>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+impl ScheduledFlexibleEvent {
+    pub const fn event_id(&self) -> FlexibleEventId {
+        self.event_id
+    }
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn start(&self) -> DateTime<Utc> {
+        self.start
+    }
+    pub fn end(&self) -> DateTime<Utc> {
+        self.end
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlexibleEventUnscheduledReason {
+    NoAvailableSlotInWindow,
+    LeftOutToMaximizeFlexibleEvents,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnscheduledFlexibleEvent {
+    event_id: FlexibleEventId,
+    title: String,
+    reason: FlexibleEventUnscheduledReason,
+}
+
+impl UnscheduledFlexibleEvent {
+    pub const fn event_id(&self) -> FlexibleEventId {
+        self.event_id
+    }
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub const fn reason(&self) -> FlexibleEventUnscheduledReason {
+        self.reason
+    }
 }
 
 impl ScheduledTask {
@@ -76,6 +125,8 @@ pub struct WeeklyPlan {
     scheduled: Vec<ScheduledTask>,
     unscheduled: Vec<UnscheduledTask>,
     fixed_events: Vec<FixedEvent>,
+    scheduled_flexible_events: Vec<ScheduledFlexibleEvent>,
+    unscheduled_flexible_events: Vec<UnscheduledFlexibleEvent>,
     quota_progress: Vec<QuotaProgress>,
 }
 
@@ -97,6 +148,12 @@ impl WeeklyPlan {
     }
     pub fn fixed_events(&self) -> &[FixedEvent] {
         &self.fixed_events
+    }
+    pub fn scheduled_flexible_events(&self) -> &[ScheduledFlexibleEvent] {
+        &self.scheduled_flexible_events
+    }
+    pub fn unscheduled_flexible_events(&self) -> &[UnscheduledFlexibleEvent] {
+        &self.unscheduled_flexible_events
     }
     pub fn quota_progress(&self) -> &[QuotaProgress] {
         &self.quota_progress
@@ -165,10 +222,17 @@ impl std::error::Error for OptimizerError {}
 
 #[derive(Clone)]
 struct Candidate<'a> {
-    task: &'a Task,
+    kind: CandidateKind<'a>,
     duration_minutes: i64,
     hard_deadline_offset: Option<i64>,
     windows: Vec<(i64, i64)>,
+    possible_starts: Option<Vec<i64>>,
+}
+
+#[derive(Clone, Copy)]
+enum CandidateKind<'a> {
+    Task(&'a Task),
+    FlexibleEvent(&'a FlexibleEvent),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +247,7 @@ struct Search {
     best: Vec<Placement>,
     current: Vec<Placement>,
     used: Vec<bool>,
+    best_score: (usize, usize),
 }
 
 impl WeeklyOptimizer {
@@ -236,6 +301,28 @@ impl WeeklyOptimizer {
         policies: &[AssociationPolicy],
         quotas: &[WorkQuota],
     ) -> Result<WeeklyPlan, OptimizerError> {
+        self.optimize_with_flexible_events_and_quotas(
+            tasks,
+            availability,
+            week_start,
+            fixed_events,
+            &[],
+            policies,
+            quotas,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn optimize_with_flexible_events_and_quotas(
+        &self,
+        tasks: &[Task],
+        availability: &WeeklyAvailability,
+        week_start: NaiveDate,
+        fixed_events: &[FixedEvent],
+        flexible_events: &[FlexibleEvent],
+        policies: &[AssociationPolicy],
+        quotas: &[WorkQuota],
+    ) -> Result<WeeklyPlan, OptimizerError> {
         if week_start.weekday() != chrono::Weekday::Mon {
             return Err(OptimizerError::WeekMustStartOnMonday);
         }
@@ -246,8 +333,8 @@ impl WeeklyOptimizer {
         let end_utc = local_boundary(zone, week_end.and_time(NaiveTime::MIN))?;
         let total_minutes = (end_utc - start_utc).num_minutes();
         validate_fixed_events(fixed_events, start_utc, end_utc)?;
-        let mut candidates = Vec::new();
         let mut unscheduled = Vec::new();
+        let mut candidates = Vec::new();
         for task in tasks {
             match task.status() {
                 TaskStatus::Completed => {
@@ -298,69 +385,148 @@ impl WeeklyOptimizer {
                         })
                     });
                     candidates.push(Candidate {
-                        task,
+                        kind: CandidateKind::Task(task),
                         duration_minutes,
                         hard_deadline_offset,
                         windows: free_windows,
+                        possible_starts: None,
                     });
                 }
             }
         }
 
-        // Stable priority ordering also supplies deterministic tie-breaking.
-        candidates.sort_by(|left, right| compare_priority(left.task, right.task));
+        for event in flexible_events {
+            let policy = event
+                .association_id()
+                .and_then(|id| policies.iter().find(|policy| policy.association_id() == id));
+            let free_windows = resolve_candidate_windows(
+                start_utc,
+                total_minutes,
+                zone,
+                availability,
+                policy,
+                fixed_events,
+            );
+            let event_window_start = (event.window_start() - start_utc).num_minutes();
+            let event_window_end = (event.window_end() - start_utc).num_minutes();
+            let duration_minutes = event.duration().as_secs().div_ceil(60) as i64;
+            let possible_starts = flexible_event_starts(
+                start_utc,
+                zone,
+                &free_windows,
+                event_window_start,
+                event_window_end,
+                duration_minutes,
+            );
+            candidates.push(Candidate {
+                kind: CandidateKind::FlexibleEvent(event),
+                duration_minutes,
+                hard_deadline_offset: None,
+                windows: free_windows,
+                possible_starts: Some(possible_starts),
+            });
+        }
+
+        // Task priority remains stable; event input order provides deterministic ties.
+        candidates.sort_by(|left, right| match (&left.kind, &right.kind) {
+            (CandidateKind::Task(left), CandidateKind::Task(right)) => {
+                compare_priority(left, right)
+            }
+            (CandidateKind::Task(_), CandidateKind::FlexibleEvent(_)) => std::cmp::Ordering::Less,
+            (CandidateKind::FlexibleEvent(_), CandidateKind::Task(_)) => {
+                std::cmp::Ordering::Greater
+            }
+            _ => std::cmp::Ordering::Equal,
+        });
         let mut search = Search {
             best: Vec::new(),
             current: Vec::new(),
             used: vec![false; candidates.len()],
+            best_score: (0, 0),
         };
         search_candidates(&candidates, 0, &mut search);
 
-        let mut scheduled = search
-            .best
-            .iter()
-            .map(|placement| {
-                let task = candidates[placement.candidate_index].task;
-                ScheduledTask {
+        let mut scheduled = Vec::new();
+        let mut scheduled_flexible_events = Vec::new();
+        let mut unscheduled_flexible_events = Vec::new();
+        for placement in &search.best {
+            let start = start_utc + ChronoDuration::minutes(placement.start);
+            let end = start_utc + ChronoDuration::minutes(placement.end);
+            match candidates[placement.candidate_index].kind {
+                CandidateKind::Task(task) => scheduled.push(ScheduledTask {
                     task_id: task.id(),
                     title: task.title().to_owned(),
-                    start: start_utc + ChronoDuration::minutes(placement.start),
-                    end: start_utc + ChronoDuration::minutes(placement.end),
+                    start,
+                    end,
+                }),
+                CandidateKind::FlexibleEvent(event) => {
+                    scheduled_flexible_events.push(ScheduledFlexibleEvent {
+                        event_id: event.id(),
+                        title: event.title().to_owned(),
+                        association_id: event.association_id(),
+                        start,
+                        end,
+                    })
                 }
-            })
-            .collect::<Vec<_>>();
+            }
+        }
         scheduled.sort_by_key(|item| item.start);
+        scheduled_flexible_events.sort_by_key(|item| item.start);
 
         for (index, candidate) in candidates.iter().enumerate() {
             if search.best.iter().any(|item| item.candidate_index == index) {
                 continue;
             }
-            let reason = if can_fit(candidate, 0) {
-                UnscheduledReason::LeftOutToMaximizeTaskCount
-            } else {
-                UnscheduledReason::CannotFitWithinWeekAndHardDeadline
-            };
-            unscheduled.push(outcome(candidate.task, reason));
+            match candidate.kind {
+                CandidateKind::Task(task) => {
+                    let reason = if can_fit(candidate, 0) {
+                        UnscheduledReason::LeftOutToMaximizeTaskCount
+                    } else {
+                        UnscheduledReason::CannotFitWithinWeekAndHardDeadline
+                    };
+                    unscheduled.push(outcome(task, reason));
+                }
+                CandidateKind::FlexibleEvent(event) => {
+                    let reason = if candidate
+                        .possible_starts
+                        .as_ref()
+                        .is_some_and(|starts| !starts.is_empty())
+                    {
+                        FlexibleEventUnscheduledReason::LeftOutToMaximizeFlexibleEvents
+                    } else {
+                        FlexibleEventUnscheduledReason::NoAvailableSlotInWindow
+                    };
+                    unscheduled_flexible_events.push(UnscheduledFlexibleEvent {
+                        event_id: event.id(),
+                        title: event.title().to_owned(),
+                        reason,
+                    });
+                }
+            }
         }
 
+        let quota_progress = build_quota_progress(
+            quotas,
+            &candidates,
+            &search.best,
+            fixed_events,
+            &scheduled_flexible_events,
+            start_utc,
+            end_utc,
+        );
         Ok(WeeklyPlan {
             week_start,
             time_zone: zone,
             scheduled,
             unscheduled,
+            scheduled_flexible_events,
+            unscheduled_flexible_events,
             fixed_events: fixed_events
                 .iter()
                 .filter(|event| event.start() < end_utc && event.end() > start_utc)
                 .cloned()
                 .collect(),
-            quota_progress: build_quota_progress(
-                quotas,
-                &candidates,
-                &search.best,
-                fixed_events,
-                start_utc,
-                end_utc,
-            ),
+            quota_progress,
         })
     }
 }
@@ -470,6 +636,7 @@ fn build_quota_progress(
     candidates: &[Candidate<'_>],
     placements: &[Placement],
     events: &[FixedEvent],
+    flexible_events: &[ScheduledFlexibleEvent],
     week_start: DateTime<Utc>,
     week_end: DateTime<Utc>,
 ) -> Vec<QuotaProgress> {
@@ -485,12 +652,19 @@ fn build_quota_progress(
                 Duration::from_secs((end - start).num_seconds() as u64);
         }
     }
+    for event in flexible_events {
+        if let Some(association_id) = event.association_id {
+            *event_time.entry(association_id).or_default() +=
+                Duration::from_secs((event.end - event.start).num_seconds() as u64);
+        }
+    }
     let mut task_time = std::collections::HashMap::<AssociationId, Duration>::new();
     for placement in placements {
-        let task = candidates[placement.candidate_index].task;
-        if let Some(association_id) = task.association_id() {
-            *task_time.entry(association_id).or_default() +=
-                task.estimated_duration().unwrap_or_default();
+        if let CandidateKind::Task(task) = candidates[placement.candidate_index].kind {
+            if let Some(association_id) = task.association_id() {
+                *task_time.entry(association_id).or_default() +=
+                    task.estimated_duration().unwrap_or_default();
+            }
         }
     }
     quotas
@@ -535,11 +709,36 @@ fn earliest_placement(candidate: &Candidate<'_>, after: i64) -> Option<(i64, i64
 }
 
 fn search_candidates(candidates: &[Candidate<'_>], cursor: i64, search: &mut Search) {
-    if search.current.len() > search.best.len() {
+    let current_score = search.current.iter().fold((0, 0), |mut score, placement| {
+        match candidates[placement.candidate_index].kind {
+            CandidateKind::FlexibleEvent(_) => score.0 += 1,
+            CandidateKind::Task(_) => score.1 += 1,
+        }
+        score
+    });
+    if current_score > search.best_score {
+        search.best_score = current_score;
         search.best.clone_from(&search.current);
     }
-    let remaining = search.used.iter().filter(|used| !**used).count();
-    if search.current.len() + remaining <= search.best.len() {
+    let (remaining_events, remaining_tasks) =
+        search
+            .used
+            .iter()
+            .enumerate()
+            .fold((0, 0), |mut counts, (index, used)| {
+                if !*used {
+                    match candidates[index].kind {
+                        CandidateKind::FlexibleEvent(_) => counts.0 += 1,
+                        CandidateKind::Task(_) => counts.1 += 1,
+                    }
+                }
+                counts
+            });
+    let upper_bound = (
+        current_score.0 + remaining_events,
+        current_score.1 + remaining_tasks,
+    );
+    if upper_bound <= search.best_score {
         return;
     }
 
@@ -547,19 +746,51 @@ fn search_candidates(candidates: &[Candidate<'_>], cursor: i64, search: &mut Sea
         if search.used[index] {
             continue;
         }
-        let Some((start, end)) = earliest_placement(&candidates[index], cursor) else {
-            continue;
+        let candidate = &candidates[index];
+        let placements = if let Some(starts) = &candidate.possible_starts {
+            starts
+                .iter()
+                .copied()
+                .filter(|start| *start >= cursor)
+                .map(|start| (start, start + candidate.duration_minutes))
+                .collect::<Vec<_>>()
+        } else {
+            earliest_placement(candidate, cursor).into_iter().collect()
         };
-        search.used[index] = true;
-        search.current.push(Placement {
-            candidate_index: index,
-            start,
-            end,
-        });
-        search_candidates(candidates, end, search);
-        search.current.pop();
-        search.used[index] = false;
+        for (start, end) in placements {
+            search.used[index] = true;
+            search.current.push(Placement {
+                candidate_index: index,
+                start,
+                end,
+            });
+            search_candidates(candidates, end, search);
+            search.current.pop();
+            search.used[index] = false;
+        }
     }
+}
+
+fn flexible_event_starts(
+    week_start: DateTime<Utc>,
+    zone: Tz,
+    available_windows: &[(i64, i64)],
+    requested_start: i64,
+    requested_end: i64,
+    duration: i64,
+) -> Vec<i64> {
+    let mut starts = Vec::new();
+    for &(available_start, available_end) in available_windows {
+        let first = available_start.max(requested_start);
+        let last_exclusive = available_end.min(requested_end) - duration + 1;
+        for offset in first..last_exclusive {
+            let local = (week_start + ChronoDuration::minutes(offset)).with_timezone(&zone);
+            if local.minute().is_multiple_of(30) && local.second() == 0 {
+                starts.push(offset);
+            }
+        }
+    }
+    starts
 }
 
 #[cfg(test)]

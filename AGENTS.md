@@ -73,11 +73,14 @@ Build an independent deterministic weekly optimizer and its planning inputs.
 - Store and display periods as sorted, merged daily ranges; split overnight input at local midnight. An empty allowed-window set means unrestricted by association policy; forbidden periods are subtracted. Global unavailable periods still apply.
 - Keep the existing simple terminal interface and local JSON persistence.
 - Users can add and remove date-specific fixed events in the terminal and associate them with a user-defined activity association.
+- Users can define date-specific flexible events with a strict time window and a duration in 30-minute increments; the optimizer chooses local half-hour start times.
 - Preserve existing saved tasks when changing the storage format.
 - The weekly optimizer accepts task, availability, and week data as inputs, keeps tasks indivisible, and maximizes the number of fully scheduled tasks.
 - Users define activity associations and weekly quotas; tasks and fixed events can each link to one association.
 - Tasks may have no association or one primary association; association policy is optional. Fixed events block every association.
+- Flexible events may have no association or one association; their windows obey global availability and the selected association policy, and scheduled intervals block all other work.
 - Report tasks that cannot fit individually separately from tasks left out by conflicts with the selected plan.
 - Report quota progress using associated fixed-event time and scheduled task estimates; quota targets do not yet create schedulable work.
+- Prioritize the number of flexible events placed, then maximize fully scheduled task count; report events that cannot fit or conflict with other selected flexible events.
 
-Do not add agent orchestration, calendar integrations, one-off availability exceptions, flexible commitments, task splitting, or human workload optimization in this milestone.
+Do not add agent orchestration, calendar integrations, one-off availability exceptions, recurring flexible events, task splitting, or human workload optimization in this milestone.

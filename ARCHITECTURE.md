@@ -72,6 +72,16 @@ before the branch-and-bound search; the search receives usable intervals and
 does not depend on association names. Overlapping fixed events make the input
 infeasible.
 
+`FlexibleEvent` is a date-specific scheduling input with an absolute time
+window, a duration in 30-minute increments, and an optional association. Its
+start must fall on a local half-hour boundary and its full duration must fit
+inside the entered window, global availability, and any association policy.
+The optimizer first maximizes the number of flexible events it can place, then
+maximizes the number of fully scheduled tasks. An event that cannot be placed
+is reported separately; it does not make the whole weekly plan infeasible.
+Selected flexible events block all associations and contribute their duration
+to an associated quota.
+
 The branch-and-bound search keeps each task within one indivisible work period
 and maximizes the number of fully scheduled tasks. Hard deadlines constrain
 placements; soft deadlines are preferences. Free time is treated as eligible

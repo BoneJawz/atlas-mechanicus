@@ -20,8 +20,9 @@
 5. Enter and persist fixed event intervals; report quota credit for associated events — current
 6. Define activity associations and weekly quotas; link tasks and events and report quota progress — current
 7. Resolve association windows before search; tasks without policy remain globally schedulable — current
+8. Schedule date-specific flexible events within strict windows on a 30-minute start grid, then maximize task completion — current
 
-Enforcing quota targets through generated or splittable work sessions, flexible commitments, one-off unavailable dates, task splitting, external calendar integrations, and human workload optimization remain later work.
+Enforcing quota targets through generated or splittable work sessions, recurring flexible events, one-off unavailable dates, task splitting, external calendar integrations, and human workload optimization remain later work.
 
 ## Phase 4 — Human Workload Model
 

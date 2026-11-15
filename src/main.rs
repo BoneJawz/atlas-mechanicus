@@ -3,10 +3,12 @@ use std::time::Duration;
 
 use atlas_mechanicus::domain::{
     ActivityAssociation, AssociationId, AssociationPolicy, AssociationWindowType, CommitmentLevel,
-    DailyTimeRange, Deadline, DeadlineKind, FixedEvent, Task, TaskId, TaskStatus, Weekday,
-    WeeklyAvailability, WorkQuota,
+    DailyTimeRange, Deadline, DeadlineKind, FixedEvent, FlexibleEvent, Task, TaskId, TaskStatus,
+    Weekday, WeeklyAvailability, WorkQuota,
 };
-use atlas_mechanicus::optimizer::{UnscheduledReason, WeeklyOptimizer};
+use atlas_mechanicus::optimizer::{
+    FlexibleEventUnscheduledReason, UnscheduledReason, WeeklyOptimizer,
+};
 use atlas_mechanicus::storage::TaskStore;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -26,6 +28,7 @@ fn main() -> io::Result<()> {
         println!("  7) Manage fixed events");
         println!("  8) Manage associations");
         println!("  9) Manage work quotas");
+        println!(" 10) Manage flexible events");
         println!("  0) Exit");
         println!("Task file: {}", store.path().display());
 
@@ -48,6 +51,7 @@ fn main() -> io::Result<()> {
             "7" => manage_fixed_events(&mut store),
             "8" => manage_associations(&mut store),
             "9" => manage_quotas(&mut store),
+            "10" => manage_flexible_events(&mut store),
             "0" | "q" | "quit" => break,
             _ => {
                 println!("Choose 1 through 9, or 0.");
@@ -75,11 +79,12 @@ fn show_weekly_plan(store: &TaskStore) -> io::Result<()> {
     let default_week_start = local_today
         - chrono::Duration::days(i64::from(local_today.weekday().num_days_from_monday()));
     let week_start = read_week_start(default_week_start)?;
-    let plan = match WeeklyOptimizer.optimize_with_policies_and_quotas(
+    let plan = match WeeklyOptimizer.optimize_with_flexible_events_and_quotas(
         store.list_tasks(),
         availability,
         week_start,
         store.fixed_events(),
+        store.flexible_events(),
         store.association_policies(),
         store.quotas(),
     ) {
@@ -107,6 +112,33 @@ fn show_weekly_plan(store: &TaskStore) -> io::Result<()> {
             item.title(),
             start.format("%a %Y-%m-%d %H:%M"),
             end.format("%a %Y-%m-%d %H:%M")
+        );
+    }
+    if !plan.scheduled_flexible_events().is_empty() {
+        println!("Scheduled flexible events:");
+        for item in plan.scheduled_flexible_events() {
+            let start = item.start().with_timezone(&plan.time_zone());
+            let end = item.end().with_timezone(&plan.time_zone());
+            println!(
+                "  {}  {}–{}",
+                item.title(),
+                start.format("%a %Y-%m-%d %H:%M"),
+                end.format("%a %Y-%m-%d %H:%M")
+            );
+        }
+    }
+    for item in plan.unscheduled_flexible_events() {
+        let reason = match item.reason() {
+            FlexibleEventUnscheduledReason::NoAvailableSlotInWindow => {
+                "no available slot in its window"
+            }
+            FlexibleEventUnscheduledReason::LeftOutToMaximizeFlexibleEvents => {
+                "conflicts with other selected flexible events"
+            }
+        };
+        println!(
+            "Flexible event '{}' was not scheduled: {reason}.",
+            item.title()
         );
     }
     if !plan.unscheduled().is_empty() {
@@ -658,6 +690,91 @@ fn manage_fixed_events(store: &mut TaskStore) -> io::Result<()> {
             _ => println!("Choose 1, 2, 3, or 0."),
         }
     }
+}
+
+fn manage_flexible_events(store: &mut TaskStore) -> io::Result<()> {
+    loop {
+        show_flexible_events(store);
+        println!("  1) Add flexible event");
+        println!("  2) Remove flexible event");
+        println!("  0) Back to main menu");
+        match prompt("Selection: ")?.trim() {
+            "1" => add_flexible_event(store)?,
+            "2" => remove_flexible_event(store)?,
+            "0" | "" => return Ok(()),
+            _ => println!("Choose 1, 2, or 0."),
+        }
+    }
+}
+
+fn show_flexible_events(store: &TaskStore) {
+    let zone = store.weekly_availability().time_zone();
+    println!("\nFlexible events ({zone})");
+    if store.flexible_events().is_empty() {
+        println!("  None configured.");
+        return;
+    }
+    for (index, event) in store.flexible_events().iter().enumerate() {
+        let start = event.window_start().with_timezone(&zone);
+        let end = event.window_end().with_timezone(&zone);
+        let association = event
+            .association_id()
+            .and_then(|id| store.associations().iter().find(|item| item.id() == id))
+            .map_or("unclassified", |item| item.name());
+        println!(
+            "  {}. {}  window {}–{}; duration {} min ({association})",
+            index + 1,
+            event.title(),
+            start.format("%a %Y-%m-%d %H:%M"),
+            end.format("%a %Y-%m-%d %H:%M"),
+            event.duration().as_secs() / 60
+        );
+    }
+}
+
+fn add_flexible_event(store: &mut TaskStore) -> io::Result<()> {
+    println!("\nAdd flexible event (optimizer starts are on 30-minute boundaries)");
+    let title = prompt("Title: ")?;
+    let zone = store.weekly_availability().time_zone();
+    let window_start = read_event_datetime(zone, "Window start")?;
+    let window_end = read_event_datetime(zone, "Window end")?;
+    let duration = loop {
+        let input = prompt("Ideal duration in minutes (positive multiple of 30): ")?;
+        match input.trim().parse::<u64>() {
+            Ok(minutes) if minutes > 0 && minutes % 30 == 0 => {
+                break Duration::from_secs(minutes * 60)
+            }
+            _ => println!("Enter a positive number of minutes divisible by 30."),
+        }
+    };
+    let association_id = read_association_selection(store, true)?;
+    let event = FlexibleEvent::new(title, window_start, window_end, duration, association_id)
+        .map_err(task_error)?;
+    store.insert_flexible_event(event)?;
+    println!("Flexible event saved.");
+    Ok(())
+}
+
+fn remove_flexible_event(store: &mut TaskStore) -> io::Result<()> {
+    if store.flexible_events().is_empty() {
+        println!("There are no flexible events to remove.");
+        return Ok(());
+    }
+    let index = loop {
+        let input = prompt("Flexible event number to remove (blank cancels): ")?;
+        if input.trim().is_empty() {
+            return Ok(());
+        }
+        match input.trim().parse::<usize>() {
+            Ok(number) if (1..=store.flexible_events().len()).contains(&number) => {
+                break number - 1
+            }
+            _ => println!("Enter one of the listed flexible event numbers."),
+        }
+    };
+    let removed = store.remove_flexible_event(index)?;
+    println!("Removed '{}'.", removed.title());
+    Ok(())
 }
 
 fn show_fixed_events(store: &TaskStore) {
