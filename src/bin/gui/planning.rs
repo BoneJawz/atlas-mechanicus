@@ -1,5 +1,5 @@
 use atlas_mechanicus::atlas_core::domain::{
-    AssociationPolicy, FixedEvent, FlexibleEvent, Task, WeeklyAvailability, WorkQuota,
+    AssociationPolicy, FixedEvent, FlexibleEvent, Project, Task, WeeklyAvailability, WorkQuota,
 };
 use atlas_mechanicus::atlas_core::optimizer::{FlexibleEventUnscheduledReason, UnscheduledReason};
 use atlas_mechanicus::atlas_core::optimizer::{OptimizerError, WeeklyOptimizer, WeeklyPlan};
@@ -16,6 +16,7 @@ struct PlanningInputs {
     fixed_events: Vec<FixedEvent>,
     flexible_events: Vec<FlexibleEvent>,
     quotas: Vec<WorkQuota>,
+    projects: Vec<Project>,
 }
 
 impl PlanningInputs {
@@ -27,6 +28,7 @@ impl PlanningInputs {
             fixed_events: store.fixed_events().to_vec(),
             flexible_events: store.flexible_events().to_vec(),
             quotas: store.quotas().to_vec(),
+            projects: store.projects().to_vec(),
         }
     }
 
@@ -37,10 +39,11 @@ impl PlanningInputs {
             && self.fixed_events == store.fixed_events()
             && self.flexible_events == store.flexible_events()
             && self.quotas == store.quotas()
+            && self.projects == store.projects()
     }
 
     fn optimize(&self, week: NaiveDate) -> Result<WeeklyPlan, OptimizerError> {
-        WeeklyOptimizer.optimize_with_flexible_events_and_quotas(
+        WeeklyOptimizer.optimize_with_projects(
             &self.tasks,
             &self.availability,
             week,
@@ -48,6 +51,7 @@ impl PlanningInputs {
             &self.flexible_events,
             &self.policies,
             &self.quotas,
+            &self.projects,
         )
     }
 }
@@ -94,6 +98,9 @@ impl PlanningState {
                         UnscheduledReason::NoEstimate => "needs an estimated duration",
                         UnscheduledReason::AlreadyCompleted => "already completed",
                         UnscheduledReason::Cancelled => "cancelled",
+                        UnscheduledReason::ProjectTimeLimit => {
+                            "would exceed the project's weekly time limit"
+                        }
                         UnscheduledReason::CannotFitWithinWeekAndHardDeadline => {
                             "cannot fit individually within the week, windows, and hard deadline"
                         }
@@ -125,6 +132,23 @@ impl PlanningState {
                         quota.total().as_secs_f64() / 3600.0,
                         quota.target().as_secs_f64() / 3600.0
                     ));
+                }
+            });
+        }
+        if !plan.project_progress().is_empty() {
+            ui.collapsing("Project time", |ui| {
+                for project in plan.project_progress() {
+                    let scheduled = project.scheduled_time.as_secs_f64() / 3600.0;
+                    ui.label(match project.limit {
+                        Some(limit) => format!(
+                            "{}: {scheduled:.1} / {:.1} hours",
+                            project.project_name,
+                            limit.as_secs_f64() / 3600.0
+                        ),
+                        None => {
+                            format!("{}: {scheduled:.1} hours (uncapped)", project.project_name)
+                        }
+                    });
                 }
             });
         }
@@ -233,6 +257,7 @@ mod tests {
             fixed_events: vec![],
             flexible_events: vec![],
             quotas: vec![],
+            projects: vec![],
         };
         let plan = inputs
             .optimize(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap())

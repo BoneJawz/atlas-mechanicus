@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::domain::{
     AssociationId, AssociationPolicy, DeadlineKind, FixedEvent, FlexibleEvent, FlexibleEventId,
-    QuotaId, Task, TaskId, TaskStatus, WeeklyAvailability, WorkQuota,
+    Project, ProjectId, QuotaId, Task, TaskId, TaskStatus, WeeklyAvailability, WorkQuota,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -97,6 +97,7 @@ pub enum UnscheduledReason {
     Cancelled,
     CannotFitWithinWeekAndHardDeadline,
     LeftOutToMaximizeTaskCount,
+    ProjectTimeLimit,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -128,6 +129,7 @@ pub struct WeeklyPlan {
     scheduled_flexible_events: Vec<ScheduledFlexibleEvent>,
     unscheduled_flexible_events: Vec<UnscheduledFlexibleEvent>,
     quota_progress: Vec<QuotaProgress>,
+    project_progress: Vec<ProjectProgress>,
 }
 
 impl WeeklyPlan {
@@ -158,6 +160,18 @@ impl WeeklyPlan {
     pub fn quota_progress(&self) -> &[QuotaProgress] {
         &self.quota_progress
     }
+    pub fn project_progress(&self) -> &[ProjectProgress] {
+        &self.project_progress
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectProgress {
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub usable_association_time: Duration,
+    pub limit: Option<Duration>,
+    pub scheduled_time: Duration,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -202,6 +216,7 @@ pub enum OptimizerError {
     WeekMustStartOnMonday,
     InvalidLocalWeekBoundary,
     OverlappingFixedEvents,
+    InvalidProjectLinks,
 }
 
 impl std::fmt::Display for OptimizerError {
@@ -213,6 +228,9 @@ impl std::fmt::Display for OptimizerError {
             }
             Self::OverlappingFixedEvents => {
                 f.write_str("fixed events overlap within the planning week")
+            }
+            Self::InvalidProjectLinks => {
+                f.write_str("task projects must exist and use the task's association")
             }
         }
     }
@@ -227,6 +245,7 @@ struct Candidate<'a> {
     hard_deadline_offset: Option<i64>,
     windows: Vec<(i64, i64)>,
     possible_starts: Option<Vec<i64>>,
+    project_index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +267,8 @@ struct Search {
     current: Vec<Placement>,
     used: Vec<bool>,
     best_score: (usize, usize),
+    project_limits: Vec<Option<i64>>,
+    project_used: Vec<i64>,
 }
 
 impl WeeklyOptimizer {
@@ -323,6 +344,30 @@ impl WeeklyOptimizer {
         policies: &[AssociationPolicy],
         quotas: &[WorkQuota],
     ) -> Result<WeeklyPlan, OptimizerError> {
+        self.optimize_with_projects(
+            tasks,
+            availability,
+            week_start,
+            fixed_events,
+            flexible_events,
+            policies,
+            quotas,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn optimize_with_projects(
+        &self,
+        tasks: &[Task],
+        availability: &WeeklyAvailability,
+        week_start: NaiveDate,
+        fixed_events: &[FixedEvent],
+        flexible_events: &[FlexibleEvent],
+        policies: &[AssociationPolicy],
+        quotas: &[WorkQuota],
+        projects: &[Project],
+    ) -> Result<WeeklyPlan, OptimizerError> {
         if week_start.weekday() != chrono::Weekday::Mon {
             return Err(OptimizerError::WeekMustStartOnMonday);
         }
@@ -333,6 +378,23 @@ impl WeeklyOptimizer {
         let end_utc = local_boundary(zone, week_end.and_time(NaiveTime::MIN))?;
         let total_minutes = (end_utc - start_utc).num_minutes();
         validate_fixed_events(fixed_events, start_utc, end_utc)?;
+        let mut project_ids = std::collections::HashSet::new();
+        if projects
+            .iter()
+            .any(|project| !project_ids.insert(project.id()))
+            || tasks.iter().any(|task| {
+                task.project_id().is_some_and(|id| {
+                    !projects.iter().any(|project| {
+                        project.id() == id
+                            && Some(project.association_id()) == task.association_id()
+                    })
+                })
+            })
+        {
+            return Err(OptimizerError::InvalidProjectLinks);
+        }
+        let mut project_progress =
+            project_allowances(availability, week_start, fixed_events, policies, projects)?;
         let mut unscheduled = Vec::new();
         let mut candidates = Vec::new();
         for task in tasks {
@@ -390,6 +452,9 @@ impl WeeklyOptimizer {
                         hard_deadline_offset,
                         windows: free_windows,
                         possible_starts: None,
+                        project_index: task
+                            .project_id()
+                            .and_then(|id| projects.iter().position(|project| project.id() == id)),
                     });
                 }
             }
@@ -424,6 +489,7 @@ impl WeeklyOptimizer {
                 hard_deadline_offset: None,
                 windows: free_windows,
                 possible_starts: Some(possible_starts),
+                project_index: None,
             });
         }
 
@@ -443,6 +509,11 @@ impl WeeklyOptimizer {
             current: Vec::new(),
             used: vec![false; candidates.len()],
             best_score: (0, 0),
+            project_limits: project_progress
+                .iter()
+                .map(|project| project.limit.map(|limit| limit.as_secs() as i64 / 60))
+                .collect(),
+            project_used: vec![0; projects.len()],
         };
         search_candidates(&candidates, 0, &mut search);
 
@@ -479,10 +550,27 @@ impl WeeklyOptimizer {
             }
             match candidate.kind {
                 CandidateKind::Task(task) => {
-                    let reason = if can_fit(candidate, 0) {
-                        UnscheduledReason::LeftOutToMaximizeTaskCount
-                    } else {
+                    let reason = if !can_fit(candidate, 0) {
                         UnscheduledReason::CannotFitWithinWeekAndHardDeadline
+                    } else if candidate.project_index.is_some_and(|index| {
+                        search.project_limits[index].is_some_and(|limit| {
+                            let used: i64 = search
+                                .best
+                                .iter()
+                                .filter(|placement| {
+                                    candidates[placement.candidate_index].project_index
+                                        == Some(index)
+                                })
+                                .map(|placement| {
+                                    candidates[placement.candidate_index].duration_minutes
+                                })
+                                .sum();
+                            used + candidate.duration_minutes > limit
+                        })
+                    }) {
+                        UnscheduledReason::ProjectTimeLimit
+                    } else {
+                        UnscheduledReason::LeftOutToMaximizeTaskCount
                     };
                     unscheduled.push(outcome(task, reason));
                 }
@@ -514,6 +602,13 @@ impl WeeklyOptimizer {
             start_utc,
             end_utc,
         );
+        for placement in &search.best {
+            let candidate = &candidates[placement.candidate_index];
+            if let Some(index) = candidate.project_index {
+                project_progress[index].scheduled_time +=
+                    Duration::from_secs(candidate.duration_minutes as u64 * 60);
+            }
+        }
         Ok(WeeklyPlan {
             week_start,
             time_zone: zone,
@@ -527,24 +622,14 @@ impl WeeklyOptimizer {
                 .cloned()
                 .collect(),
             quota_progress,
+            project_progress,
         })
     }
 }
 
 fn compare_priority(left: &Task, right: &Task) -> std::cmp::Ordering {
-    let left_deadline = left.deadline();
-    let right_deadline = right.deadline();
-    let left_is_hard = left_deadline.is_some_and(|d| d.kind() == DeadlineKind::Hard);
-    let right_is_hard = right_deadline.is_some_and(|d| d.kind() == DeadlineKind::Hard);
-    right_is_hard
-        .cmp(&left_is_hard)
-        .then_with(|| {
-            left_deadline
-                .map(|d| d.due_date())
-                .cmp(&right_deadline.map(|d| d.due_date()))
-        })
-        .then_with(|| right.importance().value().cmp(&left.importance().value()))
-        .then_with(|| left.created_at().cmp(right.created_at()))
+    left.created_at()
+        .cmp(right.created_at())
         .then_with(|| left.id().as_uuid().cmp(&right.id().as_uuid()))
 }
 
@@ -610,6 +695,60 @@ fn resolve_candidate_windows(
         windows.push((begin, total_minutes));
     }
     windows
+}
+
+/// Caps are computed from usable association minutes before flexible events or
+/// tasks are placed. Fixed events and global/association exclusions are removed.
+pub fn project_allowances(
+    availability: &WeeklyAvailability,
+    week_start: NaiveDate,
+    fixed_events: &[FixedEvent],
+    policies: &[AssociationPolicy],
+    projects: &[Project],
+) -> Result<Vec<ProjectProgress>, OptimizerError> {
+    if week_start.weekday() != chrono::Weekday::Mon {
+        return Err(OptimizerError::WeekMustStartOnMonday);
+    }
+    let zone = availability.time_zone();
+    let start = local_boundary(zone, week_start.and_time(NaiveTime::MIN))?;
+    let end = local_boundary(
+        zone,
+        (week_start + ChronoDuration::days(7)).and_time(NaiveTime::MIN),
+    )?;
+    validate_fixed_events(fixed_events, start, end)?;
+    let mut usable_by_association = std::collections::HashMap::new();
+    Ok(projects
+        .iter()
+        .map(|project| {
+            let minutes = *usable_by_association
+                .entry(project.association_id())
+                .or_insert_with(|| {
+                    let policy = policies
+                        .iter()
+                        .find(|policy| policy.association_id() == project.association_id());
+                    resolve_candidate_windows(
+                        start,
+                        (end - start).num_minutes(),
+                        zone,
+                        availability,
+                        policy,
+                        fixed_events,
+                    )
+                    .iter()
+                    .map(|(start, end)| end - start)
+                    .sum::<i64>() as u64
+                });
+            ProjectProgress {
+                project_id: project.id(),
+                project_name: project.name().to_owned(),
+                usable_association_time: Duration::from_secs(minutes * 60),
+                limit: project
+                    .weekly_limit_percent()
+                    .map(|percent| Duration::from_secs((minutes * percent as u64 / 100) * 60)),
+                scheduled_time: Duration::ZERO,
+            }
+        })
+        .collect())
 }
 
 fn validate_fixed_events(
@@ -721,20 +860,41 @@ fn search_candidates(candidates: &[Candidate<'_>], cursor: i64, search: &mut Sea
         search.best_score = current_score;
         search.best.clone_from(&search.current);
     }
-    let (remaining_events, remaining_tasks) =
-        search
-            .used
-            .iter()
-            .enumerate()
-            .fold((0, 0), |mut counts, (index, used)| {
-                if !*used {
-                    match candidates[index].kind {
-                        CandidateKind::FlexibleEvent(_) => counts.0 += 1,
-                        CandidateKind::Task(_) => counts.1 += 1,
-                    }
+    let mut remaining_events = 0;
+    let mut remaining_tasks = 0;
+    let mut project_durations = vec![Vec::new(); search.project_limits.len()];
+    for (index, candidate) in candidates.iter().enumerate() {
+        if search.used[index] {
+            continue;
+        }
+        match candidate.kind {
+            CandidateKind::FlexibleEvent(_) => remaining_events += 1,
+            CandidateKind::Task(_) => {
+                if let Some(project) = candidate
+                    .project_index
+                    .filter(|index| search.project_limits[*index].is_some())
+                {
+                    project_durations[project].push(candidate.duration_minutes);
+                } else {
+                    remaining_tasks += 1;
                 }
-                counts
-            });
+            }
+        }
+    }
+    for (index, durations) in project_durations.iter_mut().enumerate() {
+        let Some(limit) = search.project_limits[index] else {
+            continue;
+        };
+        let mut remaining = limit - search.project_used[index];
+        durations.sort_unstable();
+        for duration in durations {
+            if *duration > remaining {
+                break;
+            }
+            remaining -= *duration;
+            remaining_tasks += 1;
+        }
+    }
     let upper_bound = (
         current_score.0 + remaining_events,
         current_score.1 + remaining_tasks,
@@ -748,6 +908,13 @@ fn search_candidates(candidates: &[Candidate<'_>], cursor: i64, search: &mut Sea
             continue;
         }
         let candidate = &candidates[index];
+        if candidate.project_index.is_some_and(|index| {
+            search.project_limits[index].is_some_and(|limit| {
+                search.project_used[index] + candidate.duration_minutes > limit
+            })
+        }) {
+            continue;
+        }
         let placements = if let Some(starts) = &candidate.possible_starts {
             starts
                 .iter()
@@ -760,6 +927,9 @@ fn search_candidates(candidates: &[Candidate<'_>], cursor: i64, search: &mut Sea
         };
         for (start, end) in placements {
             search.used[index] = true;
+            if let Some(project) = candidate.project_index {
+                search.project_used[project] += candidate.duration_minutes;
+            }
             search.current.push(Placement {
                 candidate_index: index,
                 start,
@@ -768,6 +938,9 @@ fn search_candidates(candidates: &[Candidate<'_>], cursor: i64, search: &mut Sea
             search_candidates(candidates, end, search);
             search.current.pop();
             search.used[index] = false;
+            if let Some(project) = candidate.project_index {
+                search.project_used[project] -= candidate.duration_minutes;
+            }
         }
     }
 }
@@ -840,10 +1013,168 @@ mod tests {
             deadline: None,
             estimated_duration: Some(Duration::from_secs(1800)),
             association_id: Some(test_association_id()),
+            project_id: None,
             created_at,
             updated_at: created_at,
         })
         .unwrap()
+    }
+
+    fn workweek_policy() -> AssociationPolicy {
+        let mut policy = AssociationPolicy::new(test_association_id());
+        for day in Weekday::ALL.into_iter().take(5) {
+            policy
+                .add_window(
+                    crate::atlas_core::domain::AssociationWindowType::HardAllowed,
+                    day,
+                    time(9, 0),
+                    time(17, 0),
+                )
+                .unwrap();
+        }
+        policy
+    }
+
+    #[test]
+    fn project_cap_schedules_oldest_40_of_42_half_hour_tasks_in_40_hour_week() {
+        let mut project = Project::new("Research", test_association_id()).unwrap();
+        project.set_weekly_limit_percent(Some(50)).unwrap();
+        let tasks: Vec<_> = (1..=42)
+            .rev()
+            .map(|id| {
+                let mut task = dated_task(id, 1);
+                task.set_project_id(Some(project.id()));
+                task
+            })
+            .collect();
+        let plan = WeeklyOptimizer
+            .optimize_with_projects(
+                &tasks,
+                &test_availability(),
+                monday(),
+                &[],
+                &[],
+                &[workweek_policy()],
+                &[],
+                &[project.clone()],
+            )
+            .unwrap();
+        assert_eq!(plan.scheduled_count(), 40);
+        assert_eq!(
+            plan.project_progress()[0].usable_association_time,
+            Duration::from_secs(40 * 3600)
+        );
+        assert_eq!(
+            plan.project_progress()[0].limit,
+            Some(Duration::from_secs(20 * 3600))
+        );
+        assert_eq!(
+            plan.project_progress()[0].scheduled_time,
+            Duration::from_secs(20 * 3600)
+        );
+        assert!(plan
+            .unscheduled()
+            .iter()
+            .all(|task| task.reason() == UnscheduledReason::ProjectTimeLimit));
+        assert_eq!(
+            plan.scheduled()
+                .iter()
+                .map(|task| task.task_id().as_uuid().as_u128())
+                .collect::<Vec<_>>(),
+            (1..=40).collect::<Vec<_>>()
+        );
+        project.set_weekly_limit_percent(None).unwrap();
+        let plan = WeeklyOptimizer
+            .optimize_with_projects(
+                &tasks,
+                &test_availability(),
+                monday(),
+                &[],
+                &[],
+                &[workweek_policy()],
+                &[],
+                &[project.clone()],
+            )
+            .unwrap();
+        assert_eq!(plan.scheduled_count(), 42);
+        project.set_weekly_limit_percent(Some(0)).unwrap();
+        let plan = WeeklyOptimizer
+            .optimize_with_projects(
+                &tasks,
+                &test_availability(),
+                monday(),
+                &[],
+                &[],
+                &[workweek_policy()],
+                &[],
+                &[project],
+            )
+            .unwrap();
+        assert_eq!(plan.scheduled_count(), 0);
+        assert!(plan
+            .unscheduled()
+            .iter()
+            .all(|task| task.reason() == UnscheduledReason::ProjectTimeLimit));
+    }
+
+    #[test]
+    fn project_percent_denominator_subtracts_unavailable_forbidden_and_fixed_time() {
+        use crate::atlas_core::domain::AssociationWindowType;
+        let mut availability = WeeklyAvailability::new(chrono_tz::UTC);
+        availability
+            .add_unavailable_period(Weekday::Monday, time(9, 0), time(10, 0))
+            .unwrap();
+        let mut policy = workweek_policy();
+        policy
+            .add_window(
+                AssociationWindowType::HardForbidden,
+                Weekday::Tuesday,
+                time(9, 0),
+                time(10, 0),
+            )
+            .unwrap();
+        let start =
+            Utc.from_utc_datetime(&(monday() + ChronoDuration::days(2)).and_time(time(9, 0)));
+        let event =
+            FixedEvent::new("Meeting", start, start + ChronoDuration::hours(2), None).unwrap();
+        let mut project = Project::new("Research", test_association_id()).unwrap();
+        project.set_weekly_limit_percent(Some(50)).unwrap();
+        let budget =
+            project_allowances(&availability, monday(), &[event], &[policy], &[project]).unwrap();
+        assert_eq!(
+            budget[0].usable_association_time,
+            Duration::from_secs(36 * 3600)
+        );
+        assert_eq!(budget[0].limit, Some(Duration::from_secs(18 * 3600)));
+    }
+
+    #[test]
+    fn project_cap_does_not_restrict_other_projects_or_ungrouped_tasks() {
+        let mut capped = Project::new("Capped", test_association_id()).unwrap();
+        capped.set_weekly_limit_percent(Some(0)).unwrap();
+        let free = Project::new("Free", test_association_id()).unwrap();
+        let mut first = dated_task(1, 1);
+        first.set_project_id(Some(capped.id()));
+        let mut second = dated_task(2, 1);
+        second.set_project_id(Some(free.id()));
+        let third = dated_task(3, 1);
+        let plan = WeeklyOptimizer
+            .optimize_with_projects(
+                &[first, second, third],
+                &test_availability(),
+                monday(),
+                &[],
+                &[],
+                &[workweek_policy()],
+                &[],
+                &[capped, free],
+            )
+            .unwrap();
+        assert_eq!(plan.scheduled_count(), 2);
+        assert_eq!(
+            plan.unscheduled()[0].reason(),
+            UnscheduledReason::ProjectTimeLimit
+        );
     }
 
     #[test]
@@ -881,18 +1212,18 @@ mod tests {
     }
 
     #[test]
-    fn deadlines_and_importance_still_take_precedence_over_age() {
+    fn creation_order_ignores_importance_and_deadline_priority() {
         let mut older = dated_task(1, 1);
         let mut newer = dated_task(100, 2);
         newer.set_importance(5).unwrap();
-        assert!(compare_priority(&newer, &older).is_lt());
+        assert!(compare_priority(&older, &newer).is_lt());
         older.set_deadline(Some(Deadline::new(
             monday() + ChronoDuration::days(1),
             DeadlineKind::Hard,
         )));
         assert!(compare_priority(&older, &newer).is_lt());
         newer.set_deadline(Some(Deadline::new(monday(), DeadlineKind::Hard)));
-        assert!(compare_priority(&newer, &older).is_lt());
+        assert!(compare_priority(&older, &newer).is_lt());
     }
 
     #[test]

@@ -11,11 +11,11 @@ use super::domain::task::RestoredTask;
 use super::domain::{
     ActivityAssociation, AssociationError, AssociationId, AssociationPolicy, AvailabilityError,
     CommitmentLevel, DailyTimeRange, Deadline, DeadlineKind, FixedEvent, FixedEventError,
-    FlexibleEvent, FlexibleEventError, FlexibleEventId, Importance, QuotaId, Task, TaskError,
-    TaskId, TaskStatus, Weekday, WeeklyAvailability, WorkQuota,
+    FlexibleEvent, FlexibleEventError, FlexibleEventId, Importance, Project, ProjectId, QuotaId,
+    Task, TaskError, TaskId, TaskStatus, Weekday, WeeklyAvailability, WorkQuota,
 };
 
-const STORE_VERSION: u32 = 9;
+const STORE_VERSION: u32 = 10;
 
 /// A small JSON-backed task store. Its file can be copied to transfer tasks.
 #[derive(Debug)]
@@ -28,6 +28,7 @@ pub struct TaskStore {
     flexible_events: Vec<FlexibleEvent>,
     associations: Vec<ActivityAssociation>,
     quotas: Vec<WorkQuota>,
+    projects: Vec<Project>,
 }
 
 impl TaskStore {
@@ -44,6 +45,7 @@ impl TaskStore {
                 flexible_events: Vec::new(),
                 associations: Vec::new(),
                 quotas: Vec::new(),
+                projects: Vec::new(),
             });
         }
 
@@ -55,6 +57,21 @@ impl TaskStore {
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| invalid_data("Task store has no valid version."))?;
 
+        let projects = if version == 10 {
+            let stored: Vec<StoredProject> = serde_json::from_value(
+                value
+                    .get("projects")
+                    .cloned()
+                    .ok_or_else(|| invalid_data("Task store has no projects list."))?,
+            )
+            .map_err(|error| invalid_data(error.to_string()))?;
+            stored
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<io::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let (tasks, mut weekly_availability, fixed_events, associations, quotas, association_policies, flexible_events) = match version {
             1 => {
                 let legacy: LegacyStoreFile = serde_json::from_value(value)
@@ -171,8 +188,8 @@ impl TaskStore {
                 validate_policies(&current.association_policies, &associations)?;
                 (tasks, current.weekly_availability, fixed_events, associations, quotas, current.association_policies, Vec::new())
             }
-            version if version == STORE_VERSION as u64 => {
-                let current: StoreFileV9 = serde_json::from_value(value)
+            version if version == STORE_VERSION as u64 || version == 9 => {
+                let current: StoreFileV10 = serde_json::from_value(value)
                     .map_err(|error| invalid_data(format!("Could not read task store: {error}")))?;
                 current.weekly_availability.validate().map_err(availability_error)?;
                 let tasks = current.tasks.into_iter().map(Task::try_from).collect::<io::Result<Vec<_>>>()?;
@@ -197,6 +214,7 @@ impl TaskStore {
         }
 
         ensure_unique_ids(&tasks)?;
+        validate_projects(&projects, &tasks, &associations)?;
         Ok(Self {
             path,
             tasks,
@@ -206,6 +224,7 @@ impl TaskStore {
             flexible_events,
             associations,
             quotas,
+            projects,
         })
     }
 
@@ -269,6 +288,33 @@ impl TaskStore {
     pub fn associations(&self) -> &[ActivityAssociation] {
         &self.associations
     }
+    pub fn projects(&self) -> &[Project] {
+        &self.projects
+    }
+
+    pub fn insert_project(&mut self, project: Project) -> io::Result<()> {
+        let mut next = self.projects.clone();
+        next.push(project);
+        self.save_projects(next)
+    }
+    pub fn update_project(&mut self, project: Project) -> io::Result<()> {
+        let mut next = self.projects.clone();
+        let index = next
+            .iter()
+            .position(|item| item.id() == project.id())
+            .ok_or_else(|| invalid_data("Project was not found."))?;
+        next[index] = project;
+        self.save_projects(next)
+    }
+    fn save_projects(&mut self, projects: Vec<Project>) -> io::Result<()> {
+        validate_projects(&projects, &self.tasks, &self.associations)?;
+        let previous = std::mem::replace(&mut self.projects, projects);
+        if let Err(error) = self.save() {
+            self.projects = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
     pub fn quotas(&self) -> &[WorkQuota] {
         &self.quotas
     }
@@ -312,6 +358,10 @@ impl TaskStore {
                 .iter()
                 .any(|event| event.association_id() == Some(id))
             || self.quotas.iter().any(|quota| quota.association_id() == id)
+            || self
+                .projects
+                .iter()
+                .any(|project| project.association_id() == id)
         {
             return Err(invalid_data(
                 "This association is in use. Remove its task, event, or quota links first.",
@@ -520,6 +570,7 @@ impl TaskStore {
     /// Adds a task and writes the updated store to disk.
     pub fn insert(&mut self, task: Task) -> io::Result<()> {
         self.ensure_known_association(task.association_id())?;
+        validate_task_project(&task, &self.projects)?;
         if self.tasks.iter().any(|existing| existing.id() == task.id()) {
             return Err(invalid_data(format!(
                 "A task with ID {} already exists.",
@@ -543,6 +594,7 @@ impl TaskStore {
     /// Replaces an existing task with the same identity and persists the update.
     pub fn update_task(&mut self, task: Task) -> io::Result<()> {
         self.ensure_known_association(task.association_id())?;
+        validate_task_project(&task, &self.projects)?;
         let index = self
             .tasks
             .iter()
@@ -580,8 +632,9 @@ impl TaskStore {
             fs::create_dir_all(parent)?;
         }
 
-        let stored = StoreFileV9 {
+        let stored = StoreFileV10 {
             version: STORE_VERSION,
+            projects: self.projects.iter().map(StoredProject::from).collect(),
             tasks: self.tasks.iter().map(StoredTask::from).collect(),
             weekly_availability: self.weekly_availability.clone(),
             association_policies: self.association_policies.clone(),
@@ -626,8 +679,10 @@ struct StoreFileV6 {
 }
 
 #[derive(Deserialize, Serialize)]
-struct StoreFileV9 {
+struct StoreFileV10 {
     version: u32,
+    #[serde(default)]
+    projects: Vec<StoredProject>,
     tasks: Vec<StoredTask>,
     weekly_availability: WeeklyAvailability,
     association_policies: Vec<AssociationPolicy>,
@@ -873,6 +928,8 @@ struct StoredTask {
     updated_at: DateTime<Utc>,
     #[serde(default)]
     association_id: Option<Uuid>,
+    #[serde(default)]
+    project_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -925,6 +982,7 @@ impl From<&Task> for StoredTask {
             created_at: task.created_at().to_owned(),
             updated_at: task.updated_at().to_owned(),
             association_id: task.association_id().map(AssociationId::as_uuid),
+            project_id: task.project_id().map(ProjectId::as_uuid),
         }
     }
 }
@@ -953,6 +1011,7 @@ impl TryFrom<StoredTask> for Task {
             deadline,
             estimated_duration,
             association_id: stored.association_id.map(AssociationId::from_uuid),
+            project_id: stored.project_id.map(ProjectId::from_uuid),
             created_at: stored.created_at,
             updated_at: stored.updated_at,
         })
@@ -1028,6 +1087,7 @@ fn migrate_legacy_task(legacy: LegacyStoredTask, time_zone: chrono_tz::Tz) -> io
         deadline,
         estimated_duration,
         association_id: None,
+        project_id: None,
         created_at: parse_legacy_time(&legacy.created_at_unix_nanos)?,
         updated_at: parse_legacy_time(&legacy.updated_at_unix_nanos)?,
     })
@@ -1055,6 +1115,7 @@ fn migrate_v2_task(previous: StoredTaskV2, time_zone: chrono_tz::Tz) -> io::Resu
         deadline,
         estimated_duration,
         association_id: None,
+        project_id: None,
         created_at: previous.created_at,
         updated_at: previous.updated_at,
     })
@@ -1087,6 +1148,77 @@ fn ensure_unique_ids(tasks: &[Task]) -> io::Result<()> {
     let mut ids = std::collections::HashSet::with_capacity(tasks.len());
     if tasks.iter().any(|task| !ids.insert(task.id())) {
         return Err(invalid_data("Task store contains duplicate task IDs."));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredProject {
+    id: Uuid,
+    name: String,
+    association_id: Uuid,
+    weekly_limit_percent: Option<u8>,
+}
+impl From<&Project> for StoredProject {
+    fn from(project: &Project) -> Self {
+        Self {
+            id: project.id().as_uuid(),
+            name: project.name().to_owned(),
+            association_id: project.association_id().as_uuid(),
+            weekly_limit_percent: project.weekly_limit_percent(),
+        }
+    }
+}
+impl TryFrom<StoredProject> for Project {
+    type Error = io::Error;
+    fn try_from(project: StoredProject) -> io::Result<Self> {
+        Project::restore(
+            ProjectId::from_uuid(project.id),
+            project.name,
+            AssociationId::from_uuid(project.association_id),
+            project.weekly_limit_percent,
+        )
+        .map_err(|error| invalid_data(error.to_string()))
+    }
+}
+fn validate_task_project(task: &Task, projects: &[Project]) -> io::Result<()> {
+    if let Some(id) = task.project_id() {
+        let project = projects
+            .iter()
+            .find(|project| project.id() == id)
+            .ok_or_else(|| invalid_data("Task project was not found."))?;
+        if task.association_id() != Some(project.association_id()) {
+            return Err(invalid_data(
+                "Task and project must use the same association.",
+            ));
+        }
+    }
+    Ok(())
+}
+fn validate_projects(
+    projects: &[Project],
+    tasks: &[Task],
+    associations: &[ActivityAssociation],
+) -> io::Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for project in projects {
+        if !ids.insert(project.id())
+            || !names.insert((project.association_id(), project.name().to_lowercase()))
+        {
+            return Err(invalid_data(
+                "Duplicate project ID or name within an association.",
+            ));
+        }
+        if !associations
+            .iter()
+            .any(|association| association.id() == project.association_id())
+        {
+            return Err(invalid_data("Project association was not found."));
+        }
+    }
+    for task in tasks {
+        validate_task_project(task, projects)?;
     }
     Ok(())
 }
@@ -1213,6 +1345,65 @@ fn association_error(error: AssociationError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v9_tasks_migrate_without_data_loss_then_project_links_and_caps_persist() {
+        let path = test_path();
+        let mut store = TaskStore::open(&path).unwrap();
+        let work = ActivityAssociation::new("Work").unwrap();
+        let work_id = work.id();
+        store.insert_association(work).unwrap();
+        let mut task = Task::new("Preserve me").unwrap();
+        task.set_association_id(Some(work_id));
+        task.set_description(Some("Original description".into()));
+        store.insert(task.clone()).unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        legacy["version"] = 9.into();
+        legacy.as_object_mut().unwrap().remove("projects");
+        legacy["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("project_id");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut store = TaskStore::open(&path).unwrap();
+        assert_eq!(store.list_tasks(), &[task.clone()]);
+        assert!(store.projects().is_empty());
+        let mut project = Project::new("Research", work_id).unwrap();
+        project.set_weekly_limit_percent(Some(50)).unwrap();
+        assert!(project.set_weekly_limit_percent(Some(101)).is_err());
+        store.insert_project(project.clone()).unwrap();
+        task.set_project_id(Some(project.id()));
+        store.update(task.clone()).unwrap();
+        let restored = TaskStore::open(&path).unwrap();
+        assert_eq!(restored.projects(), &[project]);
+        assert_eq!(restored.list_tasks(), &[task]);
+        let value: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(value["version"], 10);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_project_links_are_rejected_without_modifying_saved_tasks() {
+        let path = test_path();
+        let mut store = TaskStore::open(&path).unwrap();
+        let work = ActivityAssociation::new("Work").unwrap();
+        let id = work.id();
+        store.insert_association(work).unwrap();
+        let project = Project::new("Research", id).unwrap();
+        store.insert_project(project.clone()).unwrap();
+        let mut task = Task::new("Test").unwrap();
+        store.insert(task.clone()).unwrap();
+        let previous = store.list_tasks().to_vec();
+        task.set_project_id(Some(project.id()));
+        assert!(store.update(task.clone()).is_err());
+        task.set_association_id(Some(id));
+        task.set_project_id(Some(ProjectId::new()));
+        assert!(store.update(task).is_err());
+        assert_eq!(TaskStore::open(&path).unwrap().list_tasks(), previous);
+        assert!(store.remove_association(0).is_err());
+        fs::remove_file(path).unwrap();
+    }
     use crate::domain::{ActivityAssociation, AssociationWindowType, Weekday, WorkQuota};
     use chrono::TimeZone;
 

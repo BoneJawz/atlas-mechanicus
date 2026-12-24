@@ -77,6 +77,9 @@ begin the Personal Trainer's workout record model.
 
 The weekly optimizer and its planning inputs remain part of Atlas Core.
 
+- Projects group tasks within one association and may set a weekly percentage cap of that association's usable time. Caps are maximums, not reservations. Unavailable periods, association windows, and fixed events define the denominator before task and flexible-event placement.
+- Task ordering currently uses created_at ascending, then UUID; importance and deadline priority do not affect ordering. Hard deadlines remain placement constraints.
+
 - Task deadlines are calendar dates with hard or soft kinds.
 - Users can configure recurring weekly hard-allowed and hard-forbidden windows per user-defined association in one IANA time zone.
 - Store and display periods as sorted, merged daily ranges; split overnight input at local midnight. An empty allowed-window set means unrestricted by association policy; forbidden periods are subtracted. Global unavailable periods still apply.

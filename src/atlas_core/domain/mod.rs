@@ -3,7 +3,9 @@ pub mod association_policy;
 pub mod availability;
 pub mod fixed_event;
 pub mod flexible_event;
+pub mod project;
 pub mod task;
+pub use project::{Project, ProjectError, ProjectId};
 
 pub use association::{
     ActivityAssociation, Association, AssociationError, AssociationId, QuotaId, WorkQuota,

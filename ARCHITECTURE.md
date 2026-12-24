@@ -117,6 +117,19 @@ requirements remain later increments.
 
 ## Shared Task Domain Boundary
 
+Projects belong to Atlas Core and reference one association. Tasks may link to
+one project within their association or stay ungrouped. Projects have an optional
+whole-number weekly percentage cap (0 through 100); blank means uncapped.
+The denominator is the association's usable time in the full local week after
+global unavailability, allowed/forbidden association windows, and fixed events.
+Selected flexible events still block task placement but do not change this
+denominator. Only project-linked task time consumes a project cap. Caps neither
+reserve time nor force allocation; their sum may exceed 100 percent. Task search
+uses creation time and then UUID for deterministic ties, while preserving the
+existing flexible-event-first, maximum-task-count objective and hard deadline
+constraints. Projects and task links are stored in planning JSON version 10;
+versions 1 through 9 remain readable with no project links.
+
 `Task` describes accepted work and its constraints. It is independent of the
 Personal Assistant and any specialist agent. It does not contain scheduling
 assignments, agent identity, recommendations, or orchestration state.

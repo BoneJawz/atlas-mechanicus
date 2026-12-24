@@ -15,6 +15,7 @@ pub(super) fn show(
     task: &Task,
     properties: &DisplayProperties,
     association_name: Option<&str>,
+    project_name: Option<&str>,
     ink: Color32,
     muted: Color32,
 ) -> TaskRowResponse {
@@ -77,6 +78,11 @@ pub(super) fn show(
 
     let text: Vec<_> = lines
         .into_iter()
+        .chain(if properties.project {
+            project_name.map(|name| (format!("Project: {name}"), 11.0, muted))
+        } else {
+            None
+        })
         .map(|(text, size, color)| {
             ui.painter()
                 .layout(text, FontId::proportional(size), color, text_width)

@@ -1,4 +1,4 @@
-use super::AssociationId;
+use super::{AssociationId, ProjectId};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -131,6 +131,7 @@ pub struct Task {
     deadline: Option<Deadline>,
     estimated_duration: Option<Duration>,
     association_id: Option<AssociationId>,
+    project_id: Option<ProjectId>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -145,6 +146,7 @@ pub(crate) struct RestoredTask {
     pub deadline: Option<Deadline>,
     pub estimated_duration: Option<Duration>,
     pub association_id: Option<AssociationId>,
+    pub project_id: Option<ProjectId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -164,6 +166,7 @@ impl Task {
             deadline: None,
             estimated_duration: None,
             association_id: None,
+            project_id: None,
             created_at: now,
             updated_at: now,
         })
@@ -189,6 +192,7 @@ impl Task {
             deadline: restored.deadline,
             estimated_duration: restored.estimated_duration,
             association_id: restored.association_id,
+            project_id: restored.project_id,
             created_at: restored.created_at,
             updated_at: restored.updated_at,
         })
@@ -228,6 +232,13 @@ impl Task {
 
     pub const fn association_id(&self) -> Option<AssociationId> {
         self.association_id
+    }
+    pub const fn project_id(&self) -> Option<ProjectId> {
+        self.project_id
+    }
+    pub fn set_project_id(&mut self, project_id: Option<ProjectId>) {
+        self.project_id = project_id;
+        self.touch();
     }
 
     pub fn created_at(&self) -> &DateTime<Utc> {

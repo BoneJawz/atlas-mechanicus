@@ -1,5 +1,5 @@
 use atlas_mechanicus::atlas_core::domain::{
-    AssociationId, CommitmentLevel, Deadline, DeadlineKind, Task, TaskId, TaskStatus,
+    AssociationId, CommitmentLevel, Deadline, DeadlineKind, ProjectId, Task, TaskId, TaskStatus,
 };
 use atlas_mechanicus::atlas_core::storage::TaskStore;
 use chrono::{Datelike, Duration as DateDuration, NaiveDate};
@@ -12,6 +12,8 @@ mod associations;
 mod calendar;
 #[path = "gui/planning.rs"]
 mod planning;
+#[path = "gui/projects.rs"]
+mod projects;
 #[path = "gui/task_row.rs"]
 mod task_row;
 
@@ -41,6 +43,7 @@ struct AtlasApp {
     associations: associations::AssociationPanel,
     planning: planning::PlanningState,
     calendar: calendar::Calendar,
+    projects: projects::ProjectPanel,
 }
 
 #[derive(Default)]
@@ -51,6 +54,7 @@ struct DisplayProperties {
     importance: bool,
     status: bool,
     association: bool,
+    project: bool,
 }
 
 struct EditDraft {
@@ -64,6 +68,7 @@ struct EditDraft {
     status: TaskStatus,
     commitment: CommitmentLevel,
     association_id: Option<AssociationId>,
+    project_id: Option<ProjectId>,
 }
 
 impl EditDraft {
@@ -85,6 +90,7 @@ impl EditDraft {
             status: task.status(),
             commitment: task.commitment(),
             association_id: task.association_id(),
+            project_id: task.project_id(),
         }
     }
 }
@@ -97,6 +103,7 @@ enum View {
     All,
     Calendar,
     Associations,
+    Projects,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,12 +134,14 @@ impl Default for AtlasApp {
             properties: DisplayProperties {
                 deadline: true,
                 association: true,
+                project: true,
                 ..Default::default()
             },
             edit_draft: None,
             associations: associations::AssociationPanel::default(),
             planning: planning::PlanningState::default(),
             calendar: calendar::Calendar::default(),
+            projects: projects::ProjectPanel::default(),
         }
     }
 }
@@ -175,6 +184,7 @@ impl eframe::App for AtlasApp {
                     (View::All, "All tasks"),
                     (View::Calendar, "Calendar"),
                     (View::Associations, "Associations"),
+                    (View::Projects, "Projects"),
                 ] {
                     let selected = self.view == view;
                     let text =
@@ -214,7 +224,14 @@ impl eframe::App for AtlasApp {
                     View::All => "All tasks",
                     View::Calendar => "Calendar",
                     View::Associations => "Associations",
+                    View::Projects => "Projects",
                 };
+                if self.view == View::Projects {
+                    if let Some(store) = &mut self.store {
+                        self.projects.show(ui, store, ink, muted);
+                    }
+                    return;
+                }
                 if self.view == View::Associations {
                     if let Some(store) = &mut self.store {
                         self.associations.show(ui, store, ink, muted);
@@ -290,6 +307,7 @@ impl eframe::App for AtlasApp {
                         ui.checkbox(&mut self.properties.importance, "Importance");
                         ui.checkbox(&mut self.properties.status, "Status");
                         ui.checkbox(&mut self.properties.association, "Association");
+                        ui.checkbox(&mut self.properties.project, "Project");
                     });
                 });
                 ui.add_space(18.0);
@@ -315,7 +333,7 @@ impl eframe::App for AtlasApp {
                             task.status() == TaskStatus::Pending
                                 && task.deadline().is_some_and(|due| due.due_date() > today)
                         }
-                        View::Calendar | View::Associations => false,
+                        View::Calendar | View::Associations | View::Projects => false,
                     })
                     .collect();
                 if tasks.is_empty() {
@@ -356,11 +374,19 @@ impl eframe::App for AtlasApp {
                                     })
                                     .map(|association| association.name())
                             });
+                            let project_name = self.store.as_ref().and_then(|store| {
+                                store
+                                    .projects()
+                                    .iter()
+                                    .find(|project| Some(project.id()) == task.project_id())
+                                    .map(|project| project.name())
+                            });
                             let response = task_row::show(
                                 ui,
                                 &task,
                                 &self.properties,
                                 association_name,
+                                project_name,
                                 ink,
                                 muted,
                             );
@@ -418,6 +444,11 @@ impl AtlasApp {
                 .as_ref()
                 .map(|store| store.associations().to_vec())
                 .unwrap_or_default();
+            let projects = self
+                .store
+                .as_ref()
+                .map(|store| store.projects().to_vec())
+                .unwrap_or_default();
             let mut save = false;
             let mut cancel = false;
             egui::Window::new("Edit task")
@@ -431,6 +462,7 @@ impl AtlasApp {
                         ui.add(egui::TextEdit::multiline(&mut draft.description).desired_rows(4));
                         ui.horizontal(|ui| {
                             ui.label("Association");
+                            let previous = draft.association_id;
                             let selected = associations
                                 .iter()
                                 .find(|association| Some(association.id()) == draft.association_id)
@@ -444,6 +476,30 @@ impl AtlasApp {
                                             &mut draft.association_id,
                                             Some(association.id()),
                                             association.name(),
+                                        );
+                                    }
+                                });
+                            if draft.association_id != previous {
+                                draft.project_id = None;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Project");
+                            let selected = projects
+                                .iter()
+                                .find(|project| Some(project.id()) == draft.project_id)
+                                .map_or("None", |project| project.name());
+                            egui::ComboBox::from_id_salt("edit_project")
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut draft.project_id, None, "None");
+                                    for project in projects.iter().filter(|project| {
+                                        Some(project.association_id()) == draft.association_id
+                                    }) {
+                                        ui.selectable_value(
+                                            &mut draft.project_id,
+                                            Some(project.id()),
+                                            project.name(),
                                         );
                                     }
                                 });
@@ -585,6 +641,7 @@ impl AtlasApp {
             task.set_status(draft.status);
             task.set_commitment(draft.commitment);
             task.set_association_id(draft.association_id);
+            task.set_project_id(draft.project_id);
             self.store
                 .as_mut()
                 .ok_or_else(|| "Atlas data store is unavailable.".to_owned())?

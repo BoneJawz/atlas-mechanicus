@@ -117,7 +117,7 @@ fn show_weekly_plan(store: &TaskStore) -> io::Result<()> {
     let default_week_start = local_today
         - chrono::Duration::days(i64::from(local_today.weekday().num_days_from_monday()));
     let week_start = read_week_start(default_week_start)?;
-    let plan = match WeeklyOptimizer.optimize_with_flexible_events_and_quotas(
+    let plan = match WeeklyOptimizer.optimize_with_projects(
         store.list_tasks(),
         availability,
         week_start,
@@ -125,6 +125,7 @@ fn show_weekly_plan(store: &TaskStore) -> io::Result<()> {
         store.flexible_events(),
         store.association_policies(),
         store.quotas(),
+        store.projects(),
     ) {
         Ok(plan) => plan,
         Err(error) => {
@@ -237,6 +238,7 @@ fn unscheduled_reason(reason: UnscheduledReason) -> &'static str {
         UnscheduledReason::NoEstimate => "no estimated duration is available",
         UnscheduledReason::AlreadyCompleted => "already completed",
         UnscheduledReason::Cancelled => "cancelled",
+        UnscheduledReason::ProjectTimeLimit => "would exceed the project's weekly time limit",
         UnscheduledReason::CannotFitWithinWeekAndHardDeadline => {
             "cannot fit in the available windows within the week and hard deadline"
         }
