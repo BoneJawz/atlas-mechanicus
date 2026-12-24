@@ -14,6 +14,7 @@ pub(super) fn show(
     ui: &mut Ui,
     task: &Task,
     properties: &DisplayProperties,
+    association_name: Option<&str>,
     ink: Color32,
     muted: Color32,
 ) -> TaskRowResponse {
@@ -67,6 +68,11 @@ pub(super) fn show(
             11.0,
             muted,
         ));
+    }
+    if properties.association {
+        if let Some(name) = association_name {
+            lines.push((format!("Association: {name}"), 11.0, muted));
+        }
     }
 
     let text: Vec<_> = lines

@@ -544,6 +544,7 @@ fn compare_priority(left: &Task, right: &Task) -> std::cmp::Ordering {
                 .cmp(&right_deadline.map(|d| d.due_date()))
         })
         .then_with(|| right.importance().value().cmp(&left.importance().value()))
+        .then_with(|| left.created_at().cmp(right.created_at()))
         .then_with(|| left.id().as_uuid().cmp(&right.id().as_uuid()))
 }
 
@@ -825,6 +826,73 @@ mod tests {
         }
         task.set_association_id(Some(test_association_id()));
         task
+    }
+
+    fn dated_task(id: u128, day: u32) -> Task {
+        let created_at = Utc.with_ymd_and_hms(2026, 10, day, 9, 0, 0).unwrap();
+        Task::restore(crate::atlas_core::domain::task::RestoredTask {
+            id: TaskId::from_uuid(uuid::Uuid::from_u128(id)),
+            title: format!("Task {id}"),
+            description: None,
+            status: TaskStatus::Pending,
+            importance: Default::default(),
+            commitment: crate::atlas_core::domain::CommitmentLevel::Required,
+            deadline: None,
+            estimated_duration: Some(Duration::from_secs(1800)),
+            association_id: Some(test_association_id()),
+            created_at,
+            updated_at: created_at,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn equal_priority_tasks_schedule_oldest_first_even_with_larger_uuid() {
+        let older = dated_task(100, 1);
+        let newer = dated_task(1, 2);
+        let expected = vec![older.id(), newer.id()];
+        let plan = WeeklyOptimizer
+            .optimize(&[newer, older], &test_availability(), monday())
+            .unwrap();
+        assert_eq!(
+            plan.scheduled()
+                .iter()
+                .map(|task| task.task_id())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn identical_creation_times_use_uuid_for_deterministic_order() {
+        let lower = dated_task(1, 1);
+        let higher = dated_task(100, 1);
+        let expected = vec![lower.id(), higher.id()];
+        let plan = WeeklyOptimizer
+            .optimize(&[higher, lower], &test_availability(), monday())
+            .unwrap();
+        assert_eq!(
+            plan.scheduled()
+                .iter()
+                .map(|task| task.task_id())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn deadlines_and_importance_still_take_precedence_over_age() {
+        let mut older = dated_task(1, 1);
+        let mut newer = dated_task(100, 2);
+        newer.set_importance(5).unwrap();
+        assert!(compare_priority(&newer, &older).is_lt());
+        older.set_deadline(Some(Deadline::new(
+            monday() + ChronoDuration::days(1),
+            DeadlineKind::Hard,
+        )));
+        assert!(compare_priority(&older, &newer).is_lt());
+        newer.set_deadline(Some(Deadline::new(monday(), DeadlineKind::Hard)));
+        assert!(compare_priority(&newer, &older).is_lt());
     }
 
     #[test]

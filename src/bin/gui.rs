@@ -1,11 +1,17 @@
 use atlas_mechanicus::atlas_core::domain::{
-    CommitmentLevel, Deadline, DeadlineKind, Task, TaskId, TaskStatus,
+    AssociationId, CommitmentLevel, Deadline, DeadlineKind, Task, TaskId, TaskStatus,
 };
 use atlas_mechanicus::atlas_core::storage::TaskStore;
 use chrono::{Datelike, Duration as DateDuration, NaiveDate};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use std::time::Duration;
 
+#[path = "gui/associations.rs"]
+mod associations;
+#[path = "gui/calendar.rs"]
+mod calendar;
+#[path = "gui/planning.rs"]
+mod planning;
 #[path = "gui/task_row.rs"]
 mod task_row;
 
@@ -32,6 +38,9 @@ struct AtlasApp {
     calendar_range: CalendarRange,
     properties: DisplayProperties,
     edit_draft: Option<EditDraft>,
+    associations: associations::AssociationPanel,
+    planning: planning::PlanningState,
+    calendar: calendar::Calendar,
 }
 
 #[derive(Default)]
@@ -41,6 +50,7 @@ struct DisplayProperties {
     estimate: bool,
     importance: bool,
     status: bool,
+    association: bool,
 }
 
 struct EditDraft {
@@ -53,6 +63,7 @@ struct EditDraft {
     importance: String,
     status: TaskStatus,
     commitment: CommitmentLevel,
+    association_id: Option<AssociationId>,
 }
 
 impl EditDraft {
@@ -73,6 +84,7 @@ impl EditDraft {
             importance: task.importance().value().to_string(),
             status: task.status(),
             commitment: task.commitment(),
+            association_id: task.association_id(),
         }
     }
 }
@@ -84,6 +96,7 @@ enum View {
     Upcoming,
     All,
     Calendar,
+    Associations,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,7 +109,12 @@ enum CalendarRange {
 impl Default for AtlasApp {
     fn default() -> Self {
         let (store, message) = match TaskStore::open_default() {
-            Ok(store) => (Some(store), None),
+            Ok(mut store) => {
+                let error = associations::ensure_defaults(&mut store)
+                    .err()
+                    .map(|error| format!("Could not prepare associations: {error}"));
+                (Some(store), error)
+            }
             Err(error) => (None, Some(format!("Could not open Atlas data: {error}"))),
         };
         Self {
@@ -108,15 +126,25 @@ impl Default for AtlasApp {
             calendar_range: CalendarRange::Week,
             properties: DisplayProperties {
                 deadline: true,
+                association: true,
                 ..Default::default()
             },
             edit_draft: None,
+            associations: associations::AssociationPanel::default(),
+            planning: planning::PlanningState::default(),
+            calendar: calendar::Calendar::default(),
         }
     }
 }
 
 impl eframe::App for AtlasApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(store) = &self.store {
+            self.planning.poll(store);
+        }
+        if self.planning.is_running() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         ctx.set_visuals(egui::Visuals::light());
         let ink = Color32::from_rgb(31, 38, 48);
         let muted = Color32::from_rgb(122, 132, 145);
@@ -146,6 +174,7 @@ impl eframe::App for AtlasApp {
                     (View::Upcoming, "Upcoming"),
                     (View::All, "All tasks"),
                     (View::Calendar, "Calendar"),
+                    (View::Associations, "Associations"),
                 ] {
                     let selected = self.view == view;
                     let text =
@@ -184,7 +213,16 @@ impl eframe::App for AtlasApp {
                     View::Upcoming => "Upcoming",
                     View::All => "All tasks",
                     View::Calendar => "Calendar",
+                    View::Associations => "Associations",
                 };
+                if self.view == View::Associations {
+                    if let Some(store) = &mut self.store {
+                        self.associations.show(ui, store, ink, muted);
+                    } else {
+                        ui.label("Atlas data store is unavailable.");
+                    }
+                    return;
+                }
                 if self.view == View::Calendar {
                     self.render_calendar(ui, ink, muted, accent);
                     return;
@@ -251,6 +289,7 @@ impl eframe::App for AtlasApp {
                         ui.checkbox(&mut self.properties.estimate, "Estimate");
                         ui.checkbox(&mut self.properties.importance, "Importance");
                         ui.checkbox(&mut self.properties.status, "Status");
+                        ui.checkbox(&mut self.properties.association, "Association");
                     });
                 });
                 ui.add_space(18.0);
@@ -276,7 +315,7 @@ impl eframe::App for AtlasApp {
                             task.status() == TaskStatus::Pending
                                 && task.deadline().is_some_and(|due| due.due_date() > today)
                         }
-                        View::Calendar => false,
+                        View::Calendar | View::Associations => false,
                     })
                     .collect();
                 if tasks.is_empty() {
@@ -308,7 +347,23 @@ impl eframe::App for AtlasApp {
                         let mut edit = None;
                         let mut delete = Vec::new();
                         for task in tasks {
-                            let response = task_row::show(ui, &task, &self.properties, ink, muted);
+                            let association_name = self.store.as_ref().and_then(|store| {
+                                store
+                                    .associations()
+                                    .iter()
+                                    .find(|association| {
+                                        Some(association.id()) == task.association_id()
+                                    })
+                                    .map(|association| association.name())
+                            });
+                            let response = task_row::show(
+                                ui,
+                                &task,
+                                &self.properties,
+                                association_name,
+                                ink,
+                                muted,
+                            );
                             if let Some(checked) = response.completion {
                                 complete.push((task.id(), checked));
                             }
@@ -358,6 +413,11 @@ impl eframe::App for AtlasApp {
 impl AtlasApp {
     fn render_dialogs(&mut self, ctx: &egui::Context) {
         if self.edit_draft.is_some() {
+            let associations = self
+                .store
+                .as_ref()
+                .map(|store| store.associations().to_vec())
+                .unwrap_or_default();
             let mut save = false;
             let mut cancel = false;
             egui::Window::new("Edit task")
@@ -369,6 +429,25 @@ impl AtlasApp {
                         ui.text_edit_singleline(&mut draft.title);
                         ui.label("Description");
                         ui.add(egui::TextEdit::multiline(&mut draft.description).desired_rows(4));
+                        ui.horizontal(|ui| {
+                            ui.label("Association");
+                            let selected = associations
+                                .iter()
+                                .find(|association| Some(association.id()) == draft.association_id)
+                                .map_or("None", |association| association.name());
+                            egui::ComboBox::from_id_salt("edit_association")
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut draft.association_id, None, "None");
+                                    for association in &associations {
+                                        ui.selectable_value(
+                                            &mut draft.association_id,
+                                            Some(association.id()),
+                                            association.name(),
+                                        );
+                                    }
+                                });
+                        });
                         ui.horizontal(|ui| {
                             ui.label("Deadline (YYYY-MM-DD)");
                             ui.text_edit_singleline(&mut draft.deadline);
@@ -505,6 +584,7 @@ impl AtlasApp {
                 .map_err(|error| error.to_string())?;
             task.set_status(draft.status);
             task.set_commitment(draft.commitment);
+            task.set_association_id(draft.association_id);
             self.store
                 .as_mut()
                 .ok_or_else(|| "Atlas data store is unavailable.".to_owned())?
@@ -527,7 +607,31 @@ impl AtlasApp {
         muted: Color32,
         accent: Color32,
     ) {
-        ui.heading(RichText::new("Calendar").size(28.0).strong().color(ink));
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(RichText::new("Calendar").size(28.0).strong().color(ink));
+            ui.add_space(18.0);
+            let running = self.planning.is_running();
+            if ui
+                .add_enabled(
+                    self.store.is_some() && !running,
+                    egui::Button::new(if running {
+                        "Optimizing..."
+                    } else {
+                        "Optimize this week"
+                    }),
+                )
+                .clicked()
+            {
+                if let Some(store) = &self.store {
+                    self.calendar_date = self.planning.start(store);
+                    self.calendar_range = CalendarRange::Week;
+                }
+            }
+        });
+        if let Some(message) = &self.planning.message {
+            ui.label(RichText::new(message).color(muted));
+        }
+        self.planning.show_summary(ui, muted);
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             if ui.button("Previous").clicked() {
@@ -566,25 +670,30 @@ impl AtlasApp {
         };
         ui.label(RichText::new(title).size(18.0).strong().color(ink));
         ui.add_space(12.0);
+        let Some(store) = &self.store else {
+            return;
+        };
+        let plan = self.planning.plan.as_ref();
         match self.calendar_range {
-            CalendarRange::Day => self.render_day(ui, self.calendar_date, ink, muted, accent, true),
+            CalendarRange::Day => {
+                self.calendar
+                    .time_grid(ui, store, plan, self.calendar_date, 1, (accent, muted))
+            }
             CalendarRange::Week => {
                 let start = self.calendar_date
                     - DateDuration::days(self.calendar_date.weekday().num_days_from_monday() as i64);
-                ui.columns(7, |columns| {
-                    for (offset, column) in columns.iter_mut().enumerate() {
-                        self.render_day(
-                            column,
-                            start + DateDuration::days(offset as i64),
-                            ink,
-                            muted,
-                            accent,
-                            true,
-                        );
-                    }
-                });
+                self.calendar
+                    .time_grid(ui, store, plan, start, 7, (accent, muted));
             }
-            CalendarRange::Month => self.render_month(ui, ink, muted, accent),
+            CalendarRange::Month => {
+                if let Some(date) =
+                    self.calendar
+                        .month(ui, store, plan, self.calendar_date, accent, muted)
+                {
+                    self.calendar_date = date;
+                    self.calendar_range = CalendarRange::Day;
+                }
+            }
         }
     }
 
@@ -602,86 +711,6 @@ impl AtlasApp {
                 shifted.with_day(1).unwrap_or(shifted)
             }
         };
-    }
-
-    fn render_month(&self, ui: &mut egui::Ui, ink: Color32, muted: Color32, accent: Color32) {
-        let first = self.calendar_date.with_day(1).unwrap_or(self.calendar_date);
-        let grid_start = first - DateDuration::days(first.weekday().num_days_from_monday() as i64);
-        ui.columns(7, |columns| {
-            for (index, column) in columns.iter_mut().enumerate() {
-                column.label(
-                    RichText::new(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][index])
-                        .size(11.0)
-                        .strong()
-                        .color(muted),
-                );
-            }
-        });
-        for week in 0..6 {
-            ui.columns(7, |columns| {
-                for (index, column) in columns.iter_mut().enumerate() {
-                    let date = grid_start + DateDuration::days((week * 7 + index) as i64);
-                    if date.month() == first.month() {
-                        self.render_day(column, date, ink, muted, accent, false);
-                    } else {
-                        column.label(RichText::new(date.format("%-d").to_string()).color(muted));
-                    }
-                }
-            });
-            ui.separator();
-        }
-    }
-
-    fn render_day(
-        &self,
-        ui: &mut egui::Ui,
-        date: NaiveDate,
-        ink: Color32,
-        muted: Color32,
-        accent: Color32,
-        show_weekday: bool,
-    ) {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(if show_weekday {
-                    date.format("%a %-d").to_string()
-                } else {
-                    date.format("%-d").to_string()
-                })
-                .size(12.0)
-                .strong()
-                .color(if date == chrono::Local::now().date_naive() {
-                    accent
-                } else {
-                    ink
-                }),
-            );
-            let Some(store) = &self.store else {
-                return;
-            };
-            let zone = store.weekly_availability().time_zone();
-            for task in store.list_tasks().iter().filter(|task| {
-                task.deadline()
-                    .is_some_and(|deadline| deadline.due_date() == date)
-                    && task.status() != TaskStatus::Cancelled
-            }) {
-                ui.label(RichText::new(task.title()).size(11.0).color(accent));
-            }
-            for event in store
-                .fixed_events()
-                .iter()
-                .filter(|event| event.start().with_timezone(&zone).date_naive() == date)
-            {
-                ui.label(RichText::new(event.title()).size(11.0).color(ink));
-            }
-            for event in store
-                .flexible_events()
-                .iter()
-                .filter(|event| event.window_start().with_timezone(&zone).date_naive() == date)
-            {
-                ui.label(RichText::new(event.title()).size(11.0).color(muted));
-            }
-        });
     }
 
     fn add_task(&mut self) {
